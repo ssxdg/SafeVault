@@ -84,4 +84,49 @@ try {
   fs.rmSync(directory, { recursive: true, force: true })
 }
 
-console.log('app settings verification passed')
+// 取消 PIN 涉及加密凭据替换，覆盖重启读取、写入失败和中途锁定，防止丢失解密入口。
+async function verifyPasswordRemoval() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'safevault-password-removal-'))
+  const settingsFile = path.join(directory, 'settings.json')
+  const safeStorageApi = { isEncryptionAvailable: () => true,
+    encryptString: value => Buffer.from(`protected:${value}`),
+    decryptString: value => value.toString().slice('protected:'.length) }
+  try {
+    const manager = settingsApi.createAppSettingsManager({ settingsFile, safeStorageApi })
+    let replacement
+    const removed = await manager.removePassword('001234', async (current, next) => {
+      assert.strictEqual(current, '001234')
+      replacement = next
+      assert.ok(next.length >= 32)
+      assert.strictEqual(manager.readSettings().passwordless, true)
+      assert.deepStrictEqual(manager.readPasswordCandidates(), [next, current])
+      return { success: true, passwordChanged: true }
+    })
+    assert.strictEqual(removed.success, true)
+    const restarted = settingsApi.createAppSettingsManager({ settingsFile, safeStorageApi })
+    assert.deepStrictEqual(restarted.readPasswordCandidates(), [replacement])
+    assert.strictEqual(restarted.saveIdleTimeoutMinutes(15).success, false)
+    assert.strictEqual(restarted.saveIdleTimeoutMinutes(0, { forgetPassword: true }).success, false)
+    assert.strictEqual(restarted.rememberPassword('new-master-password').success, true)
+    assert.strictEqual(restarted.readSettings().passwordless, undefined)
+    const before = restarted.readSettings()
+    const failed = await restarted.removePassword('new-master-password', async () => ({ success: false, error: '模拟写入失败' }))
+    assert.strictEqual(failed.success, false)
+    assert.deepStrictEqual(restarted.readSettings(), before)
+    const changed = await restarted.removePassword('new-master-password', async () => ({ success: false, passwordChanged: true }))
+    assert.strictEqual(changed.success, false)
+    assert.strictEqual(restarted.readSettings().passwordless, true)
+    assert.strictEqual(restarted.readPasswordCandidates().length, 1)
+    const unavailable = settingsApi.createAppSettingsManager({ settingsFile })
+    let invoked = false
+    assert.strictEqual((await unavailable.removePassword('001234', async () => { invoked = true })).success, false)
+    assert.strictEqual(invoked, false)
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+verifyPasswordRemoval().then(() => console.log('app settings verification passed')).catch(error => {
+  console.error(error)
+  process.exitCode = 1
+})

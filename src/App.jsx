@@ -61,6 +61,7 @@ function App() {
     migrate: migrateVault,
     lock: lockVault,
     updateSecurity,
+    refreshSecurityStatus,
   } = useVaultSession()
   const [data, setData] = useState(null)
   const [customThemes, setCustomThemes] = useState([])
@@ -1163,6 +1164,10 @@ function App() {
         idleTimeoutMinutes={vaultStatus.idleTimeoutMinutes ?? 15}
         rememberPasswordEnabled={vaultStatus.rememberPasswordEnabled}
         canRememberPassword={vaultStatus.canRememberPassword}
+        passwordless={vaultStatus.passwordless}
+        hasMasterPassword={vaultStatus.hasMasterPassword}
+        hasPin={vaultStatus.hasPin}
+        onRefresh={refreshSecurityStatus}
         onSave={handleSecuritySave}
         onClose={() => setIsSecuritySettingsOpen(false)}
       />}

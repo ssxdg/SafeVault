@@ -54,7 +54,10 @@ export function useVaultSession() {
       // 桌面会话也可能由浏览器连接或系统免密打开，收到解锁通知后补取数据，避免停留在加载页。
       if (!isBrowser && nextStatus?.state === 'unlocked') {
         window.electronAPI.inspectVault().then(result => {
-          if (epoch === statusEpochRef.current && result?.state === 'unlocked') setData(result.data)
+          if (epoch === statusEpochRef.current && result?.state === 'unlocked') {
+            setData(result.data)
+            setStatus(previous => ({ ...previous, ...result.status }))
+          }
         }).catch(error => {
           if (epoch === statusEpochRef.current) setStatus(previous => ({ ...previous, error: error.message }))
         })
@@ -139,8 +142,23 @@ export function useVaultSession() {
 
   const updateSecurity = useCallback(async (currentPassword, options) => {
     const result = await window.electronAPI?.updateVaultSecurity?.(currentPassword, options)
-    if (result?.success) setStatus(previous => ({ ...previous, ...result.status }))
+    if (result?.status) setStatus(previous => ({ ...previous, ...result.status }))
     return result
+  }, [])
+
+  const refreshSecurityStatus = useCallback(async () => {
+    const epoch = statusEpochRef.current
+    const result = await window.electronAPI?.inspectVault?.()
+    if (epoch !== statusEpochRef.current || result?.state !== 'unlocked') {
+      return { success: false, error: '密码库状态已变化，请重新打开安全设置。' }
+    }
+    const nextStatus = result.status
+    if (typeof nextStatus?.hasMasterPassword !== 'boolean' || typeof nextStatus?.hasPin !== 'boolean') {
+      return { success: false, error: '安全设置后台已更新，请从托盘彻底退出应用后重新启动。已有密码无需重新设置。' }
+    }
+    // 仅刷新安全状态，不覆盖编辑器中尚未保存的业务数据。
+    setStatus(previous => ({ ...previous, ...nextStatus }))
+    return { success: true, status: nextStatus }
   }, [])
 
   return {
@@ -155,5 +173,6 @@ export function useVaultSession() {
     touch,
     setIdleTimeoutMinutes,
     updateSecurity,
+    refreshSecurityStatus,
   }
 }

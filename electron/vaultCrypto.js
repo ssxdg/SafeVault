@@ -29,7 +29,7 @@ function isCanonicalBase64(value, expectedLength) {
   return decoded.length === expectedLength && decoded.toString('base64') === value
 }
 
-function isVaultEnvelope(value) {
+function isBaseVaultEnvelope(value) {
   if (!isPlainObject(value) || !isPlainObject(value.kdf) || !isPlainObject(value.cipher)) return false
 
   return value.format === VAULT_FORMAT
@@ -44,6 +44,18 @@ function isVaultEnvelope(value) {
     && isCanonicalBase64(value.cipher.iv, IV_LENGTH)
     && isCanonicalBase64(value.cipher.authTag, AUTH_TAG_LENGTH)
     && isCanonicalBase64(value.ciphertext, Buffer.from(value.ciphertext || '', 'base64').length)
+}
+
+function isVaultEnvelope(value) {
+  if (!isBaseVaultEnvelope(value)) return false
+  if (value.legacyKeyEnvelope !== undefined && (!isBaseVaultEnvelope(value.legacyKeyEnvelope)
+    || value.legacyKeyEnvelope.credentialSlots !== undefined || value.legacyKeyEnvelope.legacyKeyEnvelope !== undefined)) return false
+  if (value.credentialSlots === undefined) return true
+  // 凭据槽只包装随机数据密钥，禁止嵌套凭据槽及重复类型，兼容原有单密码信封。
+  return Array.isArray(value.credentialSlots) && value.credentialSlots.length >= 1 && value.credentialSlots.length <= 2
+    && new Set(value.credentialSlots.map(slot => slot?.type)).size === value.credentialSlots.length
+    && value.credentialSlots.every(slot => ['password', 'pin'].includes(slot?.type)
+      && isBaseVaultEnvelope(slot.envelope) && slot.envelope.credentialSlots === undefined && slot.envelope.legacyKeyEnvelope === undefined)
 }
 
 function assertPassword(password) {
@@ -119,7 +131,7 @@ async function encryptVault(data, password) {
   }
 }
 
-async function decryptVault(envelope, password) {
+async function decryptVaultPayload(envelope, password) {
   assertPassword(password)
   if (!isVaultEnvelope(envelope)) {
     throw new Error('密码库格式无效。')
@@ -152,8 +164,33 @@ async function decryptVault(envelope, password) {
   }
 }
 
+async function unlockVaultEnvelope(envelope, password) {
+  assertPassword(password)
+  if (!isVaultEnvelope(envelope)) throw new Error('密码库格式无效。')
+  try {
+    // 主进程已解锁会话及旧格式直接使用数据密钥；新格式的用户凭据从下方独立槽解包。
+    return { data: await decryptVaultPayload(envelope, password), key: password }
+  } catch {
+    for (const slot of envelope.credentialSlots || []) {
+      try {
+        const wrapped = await decryptVaultPayload(slot.envelope, password)
+        if (!isCanonicalBase64(wrapped.vaultKey, KEY_LENGTH)) continue
+        return { data: await decryptVaultPayload(envelope, wrapped.vaultKey), key: wrapped.vaultKey }
+      } catch {
+        // 允许主密码或 PIN 任一种匹配，全部失败后统一返回错误，不泄露匹配到哪一项。
+      }
+    }
+    throw new Error('密码库损坏或主密码错误。')
+  }
+}
+
+async function decryptVault(envelope, password) {
+  return (await unlockVaultEnvelope(envelope, password)).data
+}
+
 module.exports = {
   encryptVault,
   decryptVault,
   isVaultEnvelope,
+  unlockVaultEnvelope,
 }

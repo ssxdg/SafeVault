@@ -1,4 +1,9 @@
-import React, { useState, useRef } from 'react'
+import React, { useState, useRef, useEffect } from 'react'
+
+const SIDEBAR_MIN_WIDTH = 140
+const SIDEBAR_MAX_WIDTH = 420
+const SIDEBAR_DEFAULT_WIDTH = 200
+const SIDEBAR_WIDTH_KEY = 'safe-vault-sidebar-width'
 
 function Sidebar({
   tabs,
@@ -23,6 +28,57 @@ function Sidebar({
   const dragIndexRef = useRef(null)
   const renameInputRef = useRef(null)
   const newTabInputRef = useRef(null)
+  const sidebarRef = useRef(null)
+  const resizeRef = useRef(null)
+  const [isResizing, setIsResizing] = useState(false)
+  const [maxWidth, setMaxWidth] = useState(SIDEBAR_MAX_WIDTH)
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY))
+      return saved >= SIDEBAR_MIN_WIDTH && saved <= SIDEBAR_MAX_WIDTH ? saved : SIDEBAR_DEFAULT_WIDTH
+    } catch {
+      // 本机偏好不可读时使用默认宽度，不影响密码库数据。
+      return SIDEBAR_DEFAULT_WIDTH
+    }
+  })
+  const visibleWidth = Math.min(sidebarWidth, maxWidth)
+
+  useEffect(() => {
+    // 为右侧编辑区预留空间，窗口缩小时临时限制宽度，放大后恢复用户偏好。
+    const observer = new ResizeObserver(([entry]) => {
+      setMaxWidth(Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, entry.contentRect.width - 280)))
+    })
+    observer.observe(sidebarRef.current.parentElement)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth))
+    } catch (error) {
+      console.error('保存侧栏宽度失败：', error)
+    }
+  }, [sidebarWidth])
+
+  useEffect(() => {
+    if (collapsed) {
+      resizeRef.current = null
+      setIsResizing(false)
+    }
+  }, [collapsed])
+
+  const handleResizeEnd = () => {
+    resizeRef.current = null
+    setIsResizing(false)
+  }
+
+  const handleResizeKeyDown = event => {
+    const widths = { ArrowLeft: visibleWidth - 10, ArrowRight: visibleWidth + 10,
+      Home: SIDEBAR_MIN_WIDTH, End: maxWidth }
+    if (!(event.key in widths)) return
+    event.preventDefault()
+    setSidebarWidth(Math.max(SIDEBAR_MIN_WIDTH, Math.min(maxWidth, widths[event.key])))
+  }
 
   const handleDoubleClick = (e, tab) => {
     e.stopPropagation()
@@ -103,7 +159,8 @@ function Sidebar({
   const collapseButtonTitle = collapsed ? '展开侧边栏' : '收起侧边栏'
 
   return (
-    <div className={`sidebar${collapsed ? ' collapsed' : ''}`}>
+    <div ref={sidebarRef} className={`sidebar${collapsed ? ' collapsed' : ''}${isResizing ? ' sidebar-resizing' : ''}`}
+      style={{ '--sidebar-width': `${visibleWidth}px` }}>
       <div className="sidebar-collapse-row">
         <button
           type="button"
@@ -120,6 +177,31 @@ function Sidebar({
       {/* 侧栏收起时只保留窄栏按钮，避免隐藏内容继续占用点击区域或被键盘焦点误选中。 */}
       {!collapsed && (
         <>
+          {/* 指针捕获确保拖出分隔线后仍可调宽；键盘方向键也可完成相同操作。 */}
+          <div className="sidebar-resize-handle" role="separator" tabIndex={0}
+            aria-label="调整菜单栏宽度" aria-orientation="vertical"
+            aria-valuemin={SIDEBAR_MIN_WIDTH} aria-valuemax={maxWidth} aria-valuenow={visibleWidth}
+            title="拖动调整宽度，双击恢复默认；方向键微调"
+            onPointerDown={event => {
+              if (event.button !== 0 || !event.isPrimary) return
+              event.preventDefault()
+              event.currentTarget.focus()
+              event.currentTarget.setPointerCapture(event.pointerId)
+              resizeRef.current = { pointerId: event.pointerId, startX: event.clientX, width: visibleWidth }
+              setIsResizing(true)
+            }}
+            onPointerMove={event => {
+              const drag = resizeRef.current
+              if (!drag || drag.pointerId !== event.pointerId) return
+              setSidebarWidth(Math.max(SIDEBAR_MIN_WIDTH, Math.min(maxWidth, drag.width + event.clientX - drag.startX)))
+            }}
+            onPointerUp={event => {
+              handleResizeEnd()
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+            }}
+            onPointerCancel={handleResizeEnd} onLostPointerCapture={handleResizeEnd}
+            onKeyDown={handleResizeKeyDown}
+            onDoubleClick={() => setSidebarWidth(SIDEBAR_DEFAULT_WIDTH)} />
           <div className="sidebar-tabs">
             <div
               className={`sidebar-tab sidebar-notes-btn${activeSection === 'notes' ? ' active' : ''}`}

@@ -1,7 +1,8 @@
 const fs = require('fs').promises
 const path = require('path')
+const { randomBytes } = require('crypto')
 const { normalizeData } = require('./dataNormalizer')
-const { encryptVault, decryptVault, isVaultEnvelope } = require('./vaultCrypto')
+const { encryptVault, decryptVault, isVaultEnvelope, unlockVaultEnvelope } = require('./vaultCrypto')
 
 const DATA_FILE_NAME = 'safe_vault.json'
 const ENCRYPTED_FORMAT = 'safe-vault-encrypted'
@@ -14,6 +15,11 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
   const tempFile = `${dataFile}.tmp`
   const backupFile = `${dataFile}.pre-encryption-backup`
   let activePassword = null
+  let activeUnlockCredential = null
+  let activeLegacyPasswords = []
+  let activeLegacyKeyEnvelope = null
+  let activeCredentialSlots = null
+  let legacyCredentialType = null
   let sessionGeneration = 0
   let pendingEncryptedImport = null
 
@@ -67,14 +73,36 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
     return { state: 'corrupt', error: '密码库不是有效的业务数据或加密信封。' }
   }
 
-  async function writeVerifiedEnvelope(data, password, expectedSession = null, expectedPassword = password) {
+  function getCredentialStatus({ passwordless = false } = {}) {
+    // 系统托管的随机密钥不是用户主密码；已有独立凭据槽时以密码库实际状态为准。
+    if (passwordless && !activeCredentialSlots) return { hasMasterPassword: false, hasPin: false }
+    const types = activeCredentialSlots?.map(slot => slot.type) || [legacyCredentialType]
+    return { hasMasterPassword: types.includes('password'), hasPin: types.includes('pin') }
+  }
+
+  function getSessionPassword() {
+    // 仅供主进程保存系统免密凭据，绝不通过 IPC 返回数据密钥。
+    if (!activePassword) throw new Error('密码库尚未解锁。')
+    return activePassword
+  }
+
+  async function writeVerifiedEnvelope(data, password, expectedSession = null, expectedPassword = password,
+    credentialSlots = activeCredentialSlots, legacyKeyEnvelope = activeLegacyKeyEnvelope) {
     const envelope = await encryptVault(data, password)
+    if (credentialSlots) envelope.credentialSlots = credentialSlots
+    if (legacyKeyEnvelope) envelope.legacyKeyEnvelope = legacyKeyEnvelope
     await fsApi.writeFile(tempFile, JSON.stringify(envelope, null, 2), 'utf8')
 
     const writtenRaw = await fsApi.readFile(tempFile, 'utf8')
     const writtenEnvelope = JSON.parse(writtenRaw)
     if (!isVaultEnvelope(writtenEnvelope)) {
       throw new Error('加密密码库临时文件验证失败。')
+    }
+    if (JSON.stringify(writtenEnvelope.credentialSlots) !== JSON.stringify(credentialSlots || undefined)) {
+      throw new Error('密码库凭据回读校验失败。')
+    }
+    if (JSON.stringify(writtenEnvelope.legacyKeyEnvelope) !== JSON.stringify(legacyKeyEnvelope || undefined)) {
+      throw new Error('密码库兼容密钥回读校验失败。')
     }
     const verifiedData = await decryptVault(writtenEnvelope, password)
     if (JSON.stringify(verifiedData) !== JSON.stringify(data)) {
@@ -95,6 +123,8 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
       const data = normalizeData(null)
       await writeVerifiedEnvelope(data, password)
       activePassword = password
+      activeUnlockCredential = password
+      legacyCredentialType = /^\d{6,}$/.test(password) ? 'pin' : 'password'
       sessionGeneration++
       return { success: true, data }
     } catch (error) {
@@ -110,8 +140,18 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
     }
 
     try {
-      const data = normalizeData(await decryptVault(state.envelope, password))
-      activePassword = password
+      const unlocked = await unlockVaultEnvelope(state.envelope, password)
+      const data = normalizeData(unlocked.data)
+      const legacyKeyEnvelope = state.envelope.legacyKeyEnvelope || null
+      const legacy = legacyKeyEnvelope ? await decryptVault(legacyKeyEnvelope, unlocked.key) : null
+      const legacyPasswords = legacy ? legacy.passwords || [legacy.password] : []
+      if (!Array.isArray(legacyPasswords) || legacyPasswords.some(value => typeof value !== 'string' || !value)) throw new Error('密码库兼容密钥格式无效。')
+      activePassword = unlocked.key
+      activeUnlockCredential = password
+      activeLegacyPasswords = legacyPasswords
+      activeLegacyKeyEnvelope = legacyKeyEnvelope
+      activeCredentialSlots = state.envelope.credentialSlots || null
+      legacyCredentialType = /^\d{6,}$/.test(password) ? 'pin' : 'password'
       sessionGeneration++
       return { success: true, data }
     } catch (error) {
@@ -122,6 +162,8 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
   function lockVault() {
     sessionGeneration++
     activePassword = null
+    activeUnlockCredential = null
+    activeLegacyPasswords = []
     pendingEncryptedImport = null
     return { success: true }
   }
@@ -141,13 +183,75 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
       if (ticket !== sessionGeneration) throw new Error('密码库会话已变化，请重新解锁。')
       // null 只验证当前密码，供免密偏好更新使用；更换密码仍执行原子写入和回读校验。
       if (newPassword !== null) {
-        await writeVerifiedEnvelope(data, newPassword, ticket, previousPassword)
+        // 取消最后一种凭据也会换钥，保留当前及更早的快照密钥，并继续加密托管。
+        const legacyPasswords = [...new Set([previousPassword, ...activeLegacyPasswords])]
+        const legacyKeyEnvelope = await encryptVault({ passwords: legacyPasswords }, newPassword)
+        await writeVerifiedEnvelope(data, newPassword, ticket, previousPassword, null, legacyKeyEnvelope)
+        // 密文已提交后立即同步非敏感的凭据元数据，锁定事件也应看到实际生效的解锁方式。
+        activeCredentialSlots = null
+        activeLegacyKeyEnvelope = legacyKeyEnvelope
+        legacyCredentialType = /^\d{6,}$/.test(newPassword) ? 'pin' : 'password'
         // 锁定可能发生在原子替换期间；新密码已经生效，但不得恢复已清空的内存会话。
         if (ticket !== sessionGeneration) return { success: false, passwordChanged: true, error: '主密码已更新，请使用新密码重新解锁。' }
         activePassword = newPassword
+        activeUnlockCredential = newPassword
+        activeLegacyPasswords = legacyPasswords
         sessionGeneration++
       }
       return { success: true, data, passwordChanged: newPassword !== null }
+    } catch (error) {
+      return { success: false, error: error.message }
+    }
+  }
+
+  async function updateCredentials(currentPassword, { credentialType, newPassword, isSystemCredential = false } = {}) {
+    const ticket = sessionGeneration
+    const previousPassword = activePassword
+    if (!previousPassword) return { success: false, error: '请先解锁密码库。' }
+    const isRemoving = ['remove-password', 'remove-pin'].includes(credentialType)
+    const type = credentialType === 'password' || credentialType === 'remove-password' ? 'password' : 'pin'
+    if (!['password', 'pin', 'remove-password', 'remove-pin'].includes(credentialType)) return { success: false, error: '无效的凭据操作。' }
+    if (!isRemoving && (typeof newPassword !== 'string' || (type === 'pin' ? !/^\d{6,}$/.test(newPassword) : newPassword.length < 12))) {
+      return { success: false, error: type === 'pin' ? 'PIN 必须是至少 6 位纯数字。' : '主密码至少需要 12 个字符。' }
+    }
+    try {
+      const state = await inspectVault()
+      if (state.state !== 'locked') throw new Error(state.error || '当前密码库不允许修改凭据。')
+      const unlocked = await unlockVaultEnvelope(state.envelope, currentPassword)
+      if (ticket !== sessionGeneration || unlocked.key !== previousPassword) throw new Error('密码库会话已变化，请重新解锁。')
+      const data = normalizeData(unlocked.data)
+      let key = previousPassword
+      let legacyKeyEnvelope = activeLegacyKeyEnvelope
+      let legacyPasswords = activeLegacyPasswords
+      let slots = state.envelope.credentialSlots ? [...state.envelope.credentialSlots] : []
+      if (!state.envelope.credentialSlots) {
+        // 旧版只有一套凭据，升级时换用随机数据密钥，保留当前可用的主密码或 PIN。
+        key = randomBytes(32).toString('base64')
+        // 旧数据密钥用新随机密钥加密保存，PIN 或免密重启后也能恢复升级前的历史快照。
+        legacyPasswords = [...new Set([previousPassword, ...activeLegacyPasswords])]
+        legacyKeyEnvelope = await encryptVault({ passwords: legacyPasswords }, key)
+        if (!isSystemCredential) slots.push({ type: legacyCredentialType,
+          envelope: await encryptVault({ vaultKey: key }, previousPassword) })
+      }
+      if (isRemoving) {
+        if (!slots.some(slot => slot.type === type)) throw new Error(type === 'pin' ? '当前未设置 PIN。' : '当前未设置主密码。')
+        if (slots.length === 1) return { success: false, requiresSystemUnlock: true }
+        slots = slots.filter(slot => slot.type !== type)
+      } else {
+        // 两种凭据各自包装同一数据密钥，修改其中一种无需改动或知晓另一种凭据。
+        const slot = { type, envelope: await encryptVault({ vaultKey: key }, newPassword) }
+        slots = [...slots.filter(item => item.type !== type), slot]
+      }
+      await writeVerifiedEnvelope(data, key, ticket, previousPassword, slots, legacyKeyEnvelope)
+      activeCredentialSlots = slots
+      activeLegacyKeyEnvelope = legacyKeyEnvelope
+      legacyCredentialType = null
+      if (ticket !== sessionGeneration) return { success: false, passwordChanged: true, error: '凭据已更新，请使用保留的主密码或 PIN 重新解锁。' }
+      activePassword = key
+      activeUnlockCredential = currentPassword
+      activeLegacyPasswords = legacyPasswords
+      sessionGeneration++
+      return { success: true, passwordChanged: true, data }
     } catch (error) {
       return { success: false, error: error.message }
     }
@@ -157,11 +261,13 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
     pendingEncryptedImport = null
   }
 
-  // 同步基线和快照沿用当前会话的主密码，禁止在设置文件或渲染进程保存密码。
+  // 同步基线和快照携带相同的凭据槽，数据密钥仅在主进程的已解锁会话中使用。
   async function encryptSessionData(data) {
     if (!activePassword) throw new Error('密码库尚未解锁。')
     const ticket = sessionGeneration
     const envelope = await encryptVault(data, activePassword)
+    if (activeCredentialSlots) envelope.credentialSlots = activeCredentialSlots
+    if (activeLegacyKeyEnvelope) envelope.legacyKeyEnvelope = activeLegacyKeyEnvelope
     if (ticket !== sessionGeneration) throw new Error('密码库会话已变化，已停止同步。')
     return envelope
   }
@@ -169,7 +275,21 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
   async function decryptSessionData(envelope) {
     if (!activePassword) throw new Error('密码库尚未解锁。')
     const ticket = sessionGeneration
-    const data = await decryptVault(envelope, activePassword)
+    let data
+    try {
+      data = await decryptVault(envelope, activePassword)
+    } catch (error) {
+      // 首次升级独立凭据后，仍可读取用本次解锁凭据加密的旧同步基线和历史快照。
+      const compatiblePasswords = [...new Set([...activeLegacyPasswords, activeUnlockCredential])]
+        .filter(password => password && password !== activePassword)
+      for (const password of compatiblePasswords) {
+        if (ticket !== sessionGeneration) throw error
+        try { data = await decryptVault(envelope, password); break } catch {
+          // 不同历史时期使用不同数据密钥，全部匹配失败时仍返回原解密错误。
+        }
+      }
+      if (!data) throw error
+    }
     if (ticket !== sessionGeneration) throw new Error('密码库会话已变化，已停止同步。')
     return data
   }
@@ -201,6 +321,8 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
       // 备份只服务于迁移事务；主文件完成加密替换后必须移除，避免磁盘长期残留明文密码。
       await fsApi.unlink(backupFile)
       activePassword = password
+      activeUnlockCredential = password
+      legacyCredentialType = /^\d{6,}$/.test(password) ? 'pin' : 'password'
       sessionGeneration++
       return { success: true, data: normalized }
     } catch (error) {
@@ -346,6 +468,9 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
     unlockVault,
     lockVault,
     changeMasterPassword,
+    updateCredentials,
+    getCredentialStatus,
+    getSessionPassword,
     encryptSessionData,
     decryptSessionData,
     migratePlaintextVault,
@@ -379,6 +504,9 @@ module.exports = {
   unlockVault: (...args) => getDefaultManager().unlockVault(...args),
   lockVault: (...args) => getDefaultManager().lockVault(...args),
   changeMasterPassword: (...args) => getDefaultManager().changeMasterPassword(...args),
+  updateCredentials: (...args) => getDefaultManager().updateCredentials(...args),
+  getCredentialStatus: (...args) => getDefaultManager().getCredentialStatus(...args),
+  getSessionPassword: (...args) => getDefaultManager().getSessionPassword(...args),
   encryptSessionData: (...args) => getDefaultManager().encryptSessionData(...args),
   decryptSessionData: (...args) => getDefaultManager().decryptSessionData(...args),
   migratePlaintextVault: (...args) => getDefaultManager().migratePlaintextVault(...args),

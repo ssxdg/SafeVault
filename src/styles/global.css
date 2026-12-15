@@ -426,8 +426,9 @@ body {
 
 /* ===== Sidebar ===== */
 .sidebar {
-  width: 200px;
-  min-width: 200px;
+  position: relative;
+  width: var(--sidebar-width, 200px);
+  min-width: var(--sidebar-width, 200px);
   background: var(--sidebar-bg);
   display: flex;
   flex-direction: column;
@@ -436,6 +437,27 @@ body {
   border-right: 1px solid var(--sidebar-border);
   transition: width 0.2s ease-in-out, min-width 0.2s ease-in-out;
 }
+
+/* 拖动命中区放在侧栏内侧，不占用内容宽度，也不遮挡编辑器。 */
+.sidebar-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 7px;
+  z-index: 2;
+  cursor: col-resize;
+  touch-action: none;
+}
+.sidebar-resize-handle:hover,
+.sidebar-resize-handle:focus-visible,
+.sidebar-resizing .sidebar-resize-handle {
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
+  outline: none;
+}
+.sidebar.sidebar-resizing { transition: none; }
+.app-body:has(.sidebar-resizing),
+.app-body:has(.sidebar-resizing) * { cursor: col-resize; user-select: none; }
 
 /* 收起后保留一条可点击的窄栏，避免侧边栏完全消失导致用户找不到展开入口。 */
 .sidebar.collapsed {
@@ -2014,6 +2036,7 @@ body {
 /* 安全设置入口保留文字，避免用户只能靠图标猜测密码和 PIN 的修改位置。 */
 .titlebar-btn.vault-settings-btn { width: auto; padding: 0 10px; white-space: nowrap; }
 .vault-security-modal { -webkit-app-region: no-drag; }
+.vault-password-removal-notice { margin-bottom: 16px; }
 .vault-security-actions { display: flex; justify-content: flex-end; margin-top: 20px; }
 
 .vault-unlock-card .vault-error {

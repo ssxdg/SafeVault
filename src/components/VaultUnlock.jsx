@@ -3,13 +3,34 @@ import { Alert, Button, Checkbox, ConfigProvider, Form, Input, InputNumber, Moda
 
 const IDLE_TIMEOUT_PRESETS = [5, 15, 30, 60]
 
-// 安全设置与解锁页面共用主密码规则，PIN 直接作为密码库的新加密密码。
-export function VaultSecuritySettings({ theme, idleTimeoutMinutes = 15, rememberPasswordEnabled, canRememberPassword, onSave, onClose }) {
+// 主密码与 PIN 独立维护，解锁时任选一种；取消操作只影响选中的凭据。
+export function VaultSecuritySettings({ theme, idleTimeoutMinutes = 15, rememberPasswordEnabled, canRememberPassword, passwordless = false,
+  hasMasterPassword, hasPin, onRefresh, onSave, onClose }) {
   const [form] = Form.useForm()
   const timeoutMode = Form.useWatch('timeoutMode', form)
   const [credentialType, setCredentialType] = useState('keep')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [feedback, setFeedback] = useState(null)
+  const [isRefreshing, setIsRefreshing] = useState(Boolean(onRefresh))
+  const isCredentialStatusKnown = typeof hasMasterPassword === 'boolean' && typeof hasPin === 'boolean'
+  const isRemovingLastCredential = (credentialType === 'remove-password' && hasMasterPassword && !hasPin)
+    || (credentialType === 'remove-pin' && hasPin && !hasMasterPassword)
+  const usesSystemCredential = (passwordless && credentialType === 'keep') || isRemovingLastCredential
+  const isRemovingPassword = credentialType === 'remove-password'
+  const isRemovingPin = credentialType === 'remove-pin'
+  const isFormDisabled = isSubmitting || isRefreshing || !isCredentialStatusKnown
+
+  useEffect(() => {
+    if (!onRefresh) return undefined
+    let isActive = true
+    setIsRefreshing(true)
+    onRefresh().then(result => {
+      if (isActive && !result?.success) setFeedback({ type: 'error', message: result?.error || '安全状态读取失败，请重新打开。' })
+    }).catch(error => {
+      if (isActive) setFeedback({ type: 'error', message: error.message })
+    }).finally(() => { if (isActive) setIsRefreshing(false) })
+    return () => { isActive = false }
+  }, [onRefresh])
   const themeConfig = useMemo(() => {
     // 与现有同步弹窗一致，使用当前页面的颜色变量，兼容内置和导入的自定义主题。
     const styles = getComputedStyle(document.querySelector('.app') || document.documentElement)
@@ -28,9 +49,9 @@ export function VaultSecuritySettings({ theme, idleTimeoutMinutes = 15, remember
     setFeedback(null)
     try {
       const result = await onSave(values.currentPassword, {
-        credentialType, newPassword: credentialType === 'keep' ? undefined : values.newPassword,
-        rememberPassword: Boolean(values.rememberPassword),
-        idleTimeoutMinutes: values.timeoutMode === 'custom' ? values.customIdleMinutes
+        credentialType, newPassword: ['password', 'pin'].includes(credentialType) ? values.newPassword : undefined,
+        rememberPassword: usesSystemCredential || Boolean(values.rememberPassword),
+        idleTimeoutMinutes: usesSystemCredential ? 0 : values.timeoutMode === 'custom' ? values.customIdleMinutes
           : values.timeoutMode === 'never' ? 0 : Number(values.timeoutMode),
       })
       if (!result?.success) {
@@ -41,7 +62,9 @@ export function VaultSecuritySettings({ theme, idleTimeoutMinutes = 15, remember
       form.setFieldValue('rememberPassword', Boolean(result.status?.rememberPasswordEnabled))
       const minutes = result.status?.idleTimeoutMinutes ?? idleTimeoutMinutes
       form.setFieldValue('timeoutMode', minutes === 0 ? 'never' : IDLE_TIMEOUT_PRESETS.includes(minutes) ? String(minutes) : 'custom')
-      const message = credentialType === 'keep' ? '安全设置已保存。' : '安全设置已保存，下次解锁请使用更新后的主密码 / PIN。'
+      const message = result.status?.passwordless ? '所选凭据已取消，已启用本机免密。'
+        : isRemovingPassword ? '主密码已取消，PIN 保持有效。' : isRemovingPin ? 'PIN 已取消，主密码保持有效。'
+        : credentialType === 'keep' ? '安全设置已保存。' : '安全设置已保存，下次解锁请使用更新后的主密码 / PIN。'
       setCredentialType('keep')
       setFeedback({ type: result.warning ? 'warning' : 'success', message: result.warning || message })
     } catch (error) {
@@ -56,24 +79,43 @@ export function VaultSecuritySettings({ theme, idleTimeoutMinutes = 15, remember
       <Modal title="安全设置" open centered getContainer={false} footer={null}
         rootClassName="vault-security-modal" mask={{ closable: false }} keyboard={false}
         closable={!isSubmitting} onCancel={onClose}>
-        <Form form={form} layout="vertical" onFinish={handleSave} disabled={isSubmitting}
+        <Form form={form} layout="vertical" onFinish={handleSave} disabled={isFormDisabled}
           initialValues={{ rememberPassword: Boolean(rememberPasswordEnabled), customIdleMinutes: idleTimeoutMinutes || 15,
             timeoutMode: idleTimeoutMinutes === 0 ? 'never' : IDLE_TIMEOUT_PRESETS.includes(idleTimeoutMinutes) ? String(idleTimeoutMinutes) : 'custom' }}>
-          <Form.Item label="当前主密码 / PIN" name="currentPassword" rules={[{ required: true, message: '请输入当前主密码 / PIN。' }]}>
+          {!passwordless && <Form.Item label={rememberPasswordEnabled ? '当前主密码 / PIN（本机免密时可留空）' : '当前主密码 / PIN'}
+            name="currentPassword" rules={[{ required: !rememberPasswordEnabled, message: '请输入当前主密码 / PIN。' }]}>
             <Input.Password autoFocus autoComplete="current-password" />
-          </Form.Item>
+          </Form.Item>}
+          {passwordless && <p className="extension-settings-help">当前使用本机免密，可分别设置主密码或 PIN。</p>}
+          <p className="extension-settings-help">{isCredentialStatusKnown
+            ? `主密码：${hasMasterPassword ? '已设置' : '未设置'}；PIN：${hasPin ? '已设置' : '未设置'}。`
+            : isRefreshing ? '正在读取现有凭据状态…' : '凭据状态尚未同步，已有密码无需重新设置。'}</p>
           <Form.Item label="密码设置">
             <Radio.Group value={credentialType} onChange={event => {
               setCredentialType(event.target.value)
               form.resetFields(['newPassword', 'confirmation'])
+              // 系统托管时必须保留免密入口，防止设置自动锁定后无密码可解锁。
+              if ((passwordless && event.target.value === 'keep')
+                || (event.target.value === 'remove-password' && !hasPin)
+                || (event.target.value === 'remove-pin' && !hasMasterPassword)) {
+                form.setFieldsValue({ rememberPassword: true, timeoutMode: 'never' })
+              }
               setFeedback(null)
             }}>
-              <Radio value="keep">不修改密码</Radio>
-              <Radio value="password">修改主密码</Radio>
+              <Radio value="keep">{passwordless ? '保持当前设置' : '不修改密码'}</Radio>
+              <Radio value="password">{!isCredentialStatusKnown ? '设置/修改主密码' : hasMasterPassword ? '修改主密码' : '设置主密码'}</Radio>
               <Radio value="pin">设置/修改数字 PIN</Radio>
+              <Radio value="remove-password" disabled={!hasMasterPassword}>仅取消主密码</Radio>
+              <Radio value="remove-pin" disabled={!hasPin}>仅取消 PIN</Radio>
             </Radio.Group>
           </Form.Item>
-          {credentialType !== 'keep' && (
+          {(isRemovingPassword || isRemovingPin) && <Alert className="vault-password-removal-notice"
+            type={isRemovingLastCredential ? 'warning' : 'info'} showIcon
+            title={isRemovingLastCredential
+              ? `仅取消${isRemovingPin ? ' PIN' : '主密码'}，取消后使用本机免密进入。`
+              : isRemovingPin ? '仅取消 PIN，主密码继续有效。' : '仅取消主密码，PIN 继续有效。'}
+            description="每次只取消所选的一项，账号和记事本内容保留。" />}
+          {['password', 'pin'].includes(credentialType) && (
             <>
               <Form.Item label={credentialType === 'pin' ? '新 PIN（至少 6 位纯数字）' : '新主密码（至少 12 个字符）'}
                 name="newPassword" rules={[{ required: true, message: '请输入新主密码 / PIN。' },
@@ -87,11 +129,11 @@ export function VaultSecuritySettings({ theme, idleTimeoutMinutes = 15, remember
                     ? Promise.resolve() : Promise.reject(new Error('两次输入不一致。')) })]}>
                 <Input.Password autoComplete="new-password" inputMode={credentialType === 'pin' ? 'numeric' : 'text'} />
               </Form.Item>
-              <p className="extension-settings-help">保存后原主密码 / PIN 失效，已有账号和记事本内容保留。</p>
+              <p className="extension-settings-help">仅更新{credentialType === 'pin' ? ' PIN' : '主密码'}，另一种已设置的凭据保持有效，账号和记事本内容保留。</p>
             </>
           )}
           <Form.Item label="无操作自动锁定" name="timeoutMode">
-            <Select onChange={value => {
+            <Select disabled={isFormDisabled || usesSystemCredential} onChange={value => {
               // 定时锁定与重启免密互斥，选择定时锁定时同步关闭免密选项。
               if (value !== 'never') form.setFieldValue('rememberPassword', false)
             }} options={[
@@ -99,20 +141,20 @@ export function VaultSecuritySettings({ theme, idleTimeoutMinutes = 15, remember
               { value: 'custom', label: '自定义时间' }, { value: 'never', label: '不自动锁定' },
             ]} />
           </Form.Item>
-          {timeoutMode === 'custom' && <Form.Item label="自定义锁定时间（分钟）" name="customIdleMinutes"
+          {!usesSystemCredential && timeoutMode === 'custom' && <Form.Item label="自定义锁定时间（分钟）" name="customIdleMinutes"
             rules={[{ required: true, message: '请输入锁定时间。' }, { type: 'integer', min: 1, max: 1440, message: '请输入 1 到 1440 的整数。' }]}>
             <InputNumber min={1} max={1440} step={1} />
           </Form.Item>}
           <Form.Item name="rememberPassword" valuePropName="checked"
             extra="开启后下次启动直接进入，并关闭自动锁定。凭据由系统加密保存。">
             <Checkbox onChange={event => { if (event.target.checked) form.setFieldValue('timeoutMode', 'never') }}
-              disabled={isSubmitting || (!canRememberPassword && !rememberPasswordEnabled)}>本机免密打开</Checkbox>
+              disabled={isFormDisabled || usesSystemCredential || (!canRememberPassword && !rememberPasswordEnabled)}>本机免密打开</Checkbox>
           </Form.Item>
           {feedback && <Alert type={feedback.type} title={feedback.message} showIcon role="status" />}
           <div className="vault-security-actions">
             <Space>
               <Button onClick={onClose} disabled={isSubmitting}>关闭</Button>
-              <Button type="primary" htmlType="submit" loading={isSubmitting}>保存设置</Button>
+              <Button type="primary" htmlType="submit" loading={isSubmitting || isRefreshing} disabled={isFormDisabled}>保存设置</Button>
             </Space>
           </div>
         </Form>
@@ -128,6 +170,7 @@ function VaultUnlock({ appIcon, status, onUnlock, onCreate, onMigrate, onRetry }
   const [localError, setLocalError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [remember, setRemember] = useState(Boolean(status.rememberPasswordEnabled))
+  const [shouldUsePassword, setShouldUsePassword] = useState(false)
 
   useEffect(() => {
     setRemember(Boolean(status.rememberPasswordEnabled))
@@ -135,11 +178,13 @@ function VaultUnlock({ appIcon, status, onUnlock, onCreate, onMigrate, onRetry }
 
   const mode = status.state
   const needsConfirmation = mode === 'create' || mode === 'migrate'
+  const canUseSystemCredential = mode === 'locked' && status.passwordless
+  const isPasswordless = canUseSystemCredential && !shouldUsePassword
   const copy = useMemo(() => {
     if (mode === 'create') return { title: '创建本地加密密码库', action: '创建并进入' }
     if (mode === 'migrate') return { title: '加密现有密码库', action: '加密并进入' }
-    return { title: '解锁密码保险箱', action: '解锁' }
-  }, [mode])
+    return { title: '解锁密码保险箱', action: isPasswordless ? '本机免密进入' : '解锁' }
+  }, [mode, isPasswordless])
 
   if (mode === 'loading') {
     return <div className="vault-gate"><div className="vault-loading">正在检查本地密码库...</div></div>
@@ -161,7 +206,7 @@ function VaultUnlock({ appIcon, status, onUnlock, onCreate, onMigrate, onRetry }
   const handleSubmit = async (event) => {
     event.preventDefault()
     setLocalError('')
-    if (!password) {
+    if (!password && !isPasswordless) {
       setLocalError('请输入主密码。')
       return
     }
@@ -177,7 +222,8 @@ function VaultUnlock({ appIcon, status, onUnlock, onCreate, onMigrate, onRetry }
 
     setIsSubmitting(true)
     const action = mode === 'create' ? onCreate : mode === 'migrate' ? onMigrate : onUnlock
-    const result = await action(password, remember)
+    // 返回免密模式后不再发送恢复入口中残留的 PIN，明确使用系统托管凭据。
+    const result = await action(isPasswordless ? '' : password, isPasswordless || remember)
     if (!result?.success) setLocalError(result?.error || '操作失败，请重试。')
     setIsSubmitting(false)
   }
@@ -193,6 +239,8 @@ function VaultUnlock({ appIcon, status, onUnlock, onCreate, onMigrate, onRetry }
         <h1>{copy.title}</h1>
         {mode === 'migrate' && <p>检测到现有明文数据。加密成功后，程序将不再以明文保存密码。</p>}
         {needsConfirmation && <p className="vault-warning">请妥善保存主密码。忘记后无法恢复密码库内容。</p>}
+        {isPasswordless && <p>已取消主密码 / PIN，可使用当前系统账户免密进入。</p>}
+        {!isPasswordless && <>
         <label htmlFor="vault-password">主密码 / PIN</label>
         <div className="vault-password-field">
         <input
@@ -222,7 +270,8 @@ function VaultUnlock({ appIcon, status, onUnlock, onCreate, onMigrate, onRetry }
             />
           </>
         )}
-        {status.canRememberPassword && (
+        </>}
+        {!isPasswordless && status.canRememberPassword && (
           <>
             <label className="vault-remember" htmlFor="vault-remember">
               <input id="vault-remember" type="checkbox" checked={remember}
@@ -235,6 +284,10 @@ function VaultUnlock({ appIcon, status, onUnlock, onCreate, onMigrate, onRetry }
         )}
         {(localError || status.error) && <p className="vault-error" role="alert">{localError || status.error}</p>}
         {status.retryAfterMs > 0 && <p className="vault-retry">操作过于频繁，请稍后重试。</p>}
+        {canUseSystemCredential && <button className="btn" type="button" disabled={isSubmitting}
+          onClick={() => { setShouldUsePassword(value => !value); setPassword(''); setLocalError('') }}>
+          {shouldUsePassword ? '返回本机免密' : '使用主密码 / PIN'}
+        </button>}
         <button className="btn btn-primary vault-submit" type="submit" disabled={isSubmitting}>
           {isSubmitting ? '处理中...' : copy.action}
         </button>
