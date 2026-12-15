@@ -285,7 +285,8 @@ body {
 
 /* ===== TitleBar ===== */
 .titlebar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   justify-content: space-between;
   height: 42px;
@@ -293,6 +294,7 @@ body {
   -webkit-app-region: drag;
   flex-shrink: 0;
   padding: 0 12px;
+  gap: 8px;
   user-select: none;
 }
 
@@ -300,11 +302,12 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .titlebar-icon { width: 18px; height: 18px; object-fit: contain; flex-shrink: 0; }
 
-.titlebar-icon-picker { position: relative; -webkit-app-region: no-drag; }
+.titlebar-icon-picker { position: relative; flex-shrink: 0; -webkit-app-region: no-drag; }
 .titlebar-icon-button {
   display: flex;
   align-items: center;
@@ -350,6 +353,10 @@ body {
 .titlebar-icon-option img { width: 30px; height: 30px; object-fit: contain; border-radius: 5px; }
 
 .titlebar-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--titlebar-text);
   font-size: 14px;
   font-weight: 600;
@@ -361,6 +368,19 @@ body {
   align-items: center;
   gap: 2px;
   -webkit-app-region: no-drag;
+}
+
+/* 小窗口将应用设置放到第二行，首行仍保留名称、拖拽区域和窗口操作。 */
+@media (max-width: 760px) {
+  .titlebar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    height: auto;
+    min-height: 42px;
+    gap: 4px 8px;
+    padding: 6px 12px;
+  }
+  .titlebar-app-controls { grid-column: 1 / -1; grid-row: 2; }
+  .titlebar-window-controls { grid-column: 2; grid-row: 1; }
 }
 
 .theme-select {
@@ -1186,6 +1206,7 @@ body {
 
 /* ===== Bottom Bar ===== */
 .bottombar {
+  position: relative;
   min-height: 50px;
   display: flex;
   align-items: center;
@@ -1197,19 +1218,34 @@ body {
   flex-shrink: 0;
 }
 
-.bottombar-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* 同类按钮整组换行，提示浮在操作栏上方，显示与消失均不挤压按钮。 */
+.bottombar-actions { display: flex; flex: 1; min-width: 0; flex-wrap: wrap; gap: 8px 16px; }
+.bottombar-group { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.bottombar-actions .btn { min-height: 30px; white-space: nowrap; }
 
 .status-msg {
-  flex: 0 1 320px;
-  min-width: 0;
+  position: absolute;
+  right: 16px;
+  bottom: calc(100% + 10px);
+  z-index: 100;
+  max-width: min(420px, calc(100% - 32px));
+  max-height: 30vh;
+  overflow-y: auto;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-md);
+  line-height: 1.5;
   font-size: 13px;
   color: var(--success);
   font-weight: 500;
   opacity: 0;
+  visibility: hidden;
   transition: opacity 0.3s;
   overflow-wrap: anywhere;
 }
-.status-msg.visible { opacity: 1; }
+.status-msg.visible { opacity: 1; visibility: visible; }
 .status-msg.error { color: var(--danger); }
 .status-msg.info { color: var(--text-muted); }
 

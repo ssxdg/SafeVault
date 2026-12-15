@@ -73,12 +73,21 @@ function App() {
   // 账号区会在切换到记事本时卸载；视图模式放在 App 层才能让用户切回来时保留列表/卡片选择。
   const [contentViewMode, setContentViewMode] = useState('card')
   const [statusMsg, setStatusMsg] = useState('')
+  const statusTimerRef = useRef(null)
   const [dialog, setDialog] = useState(null)
   const [isBrowserSettingsOpen, setIsBrowserSettingsOpen] = useState(false)
   const [isGitSettingsOpen, setIsGitSettingsOpen] = useState(false)
   const [isSecuritySettingsOpen, setIsSecuritySettingsOpen] = useState(false)
   const [gitSyncAction, setGitSyncAction] = useState(null)
   const [gitSyncFeedback, setGitSyncFeedback] = useState(null)
+  // 同步过程中保留进度；结束后的结果自动收起，错误提示留出更长阅读时间。
+  useEffect(() => {
+    if (!gitSyncFeedback || gitSyncAction) return undefined
+    const timer = setTimeout(() => setGitSyncFeedback(null), gitSyncFeedback.type === 'error' ? 8000 : 5000)
+    return () => clearTimeout(timer)
+  }, [gitSyncFeedback, gitSyncAction])
+
+  useEffect(() => () => clearTimeout(statusTimerRef.current), [])
   const gitSyncInFlightRef = useRef(false)
   const syncPasswordPendingRef = useRef(false)
   const syncWriteBlockedRef = useRef(false)
@@ -180,8 +189,10 @@ function App() {
   }, [vaultData, vaultStatus.state])
 
   const showStatus = useCallback((msg) => {
+    // 新操作重新计时，避免上一条提示的定时器提前清除当前提示。
+    clearTimeout(statusTimerRef.current)
     setStatusMsg(msg)
-    setTimeout(() => setStatusMsg(''), 2000)
+    statusTimerRef.current = setTimeout(() => setStatusMsg(''), 3000)
   }, [])
 
   const showInfo = useCallback((options) => {

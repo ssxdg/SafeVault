@@ -115,9 +115,9 @@ function TitleBar({
             </div>
           )}
         </div>
-        <span className="titlebar-title">密码保险箱 v{__APP_VERSION__}{isBrowser ? ' · 浏览器连接' : ''}</span>
+        <span className="titlebar-title" title={`密码保险箱 v${__APP_VERSION__}${isBrowser ? ' · 浏览器连接' : ''}`}>密码保险箱 v{__APP_VERSION__}{isBrowser ? ' · 浏览器连接' : ''}</span>
       </div>
-      <div className="titlebar-controls">
+      <div className="titlebar-controls titlebar-app-controls">
         <button type="button" className="titlebar-btn vault-settings-btn" onClick={onSecuritySettings}
           disabled={isBrowser} title={isBrowser ? '安全设置请在桌面应用中修改' : '修改主密码、设置 PIN 或开启本机免密'}>
           安全设置
@@ -155,6 +155,9 @@ function TitleBar({
             🗑️
           </button>
         )}
+      </div>
+      {/* 窄窗口中窗口控制保留在首行，设置与主题另起一行，避免挤压应用名称。 */}
+      <div className="titlebar-controls titlebar-window-controls">
         <button
           className={`titlebar-btn${isAlwaysOnTop ? ' active' : ''}`}
           onClick={handleToggleTop}
