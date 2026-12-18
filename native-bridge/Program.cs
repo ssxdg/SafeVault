@@ -28,7 +28,9 @@ if (args.Length == 1 && args[0] == "clipboard-server")
             using var request = JsonDocument.Parse(line);
             requestId = request.RootElement.GetProperty("requestId").GetInt64();
             var command = request.RootElement.GetProperty("command").GetString();
-            if (command == "clipboard-capture-target") result = filler.CaptureClipboardTarget();
+            if (command == "clipboard-sequence")
+                result = new(true, "ok", ClipboardSequence: ForegroundWindowInspector.GetClipboardSequenceNumber());
+            else if (command == "clipboard-capture-target") result = filler.CaptureClipboardTarget();
             else if (command is "clipboard-paste" or "clipboard-restore-target")
             {
                 var target = request.RootElement.GetProperty("payload").Deserialize<ClipboardPasteTarget>(jsonOptions)

@@ -657,6 +657,7 @@ body {
 
 .content-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   padding: 14px 22px;
@@ -669,6 +670,7 @@ body {
 
 .search-input {
   flex: 1;
+  min-width: 140px;
   height: 40px;
   padding: 0 14px;
   border: 1px solid var(--border);
@@ -682,6 +684,22 @@ body {
 }
 .search-input:focus { border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 3px var(--focus-ring); }
 .search-input::placeholder { color: var(--input-placeholder); }
+
+/* 排序沿用现有表单原生选择框及主题变量，窄窗口允许工具栏自然换行。 */
+.content-sort { display: flex; align-items: center; gap: 8px; flex-shrink: 0; font-size: 13px; color: var(--text-secondary); }
+.content-sort select {
+  height: 40px;
+  max-width: 100%;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--input-bg);
+  font: inherit;
+  cursor: pointer;
+}
+.content-sort select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.card-actions .move-tab-btn { width: auto; padding: 0 6px; font-size: 12px; white-space: nowrap; }
 
 .view-toggle {
   display: flex;

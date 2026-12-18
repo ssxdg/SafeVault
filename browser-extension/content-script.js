@@ -12,6 +12,71 @@ let refreshTimer = null
 let hasSubmittedLogin = false
 let isCheckingLogin = false
 
+// 独立 Shadow DOM 隔离站点样式，用户名和标签名称只通过 textContent 写入。
+function chooseSaveTab(tabs, username) {
+  return new Promise(resolve => {
+    const host = document.createElement('div')
+    const shadow = host.attachShadow({ mode: 'closed' })
+    const style = document.createElement('style')
+    style.textContent = ':host{position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;background:#0006;font:14px system-ui;color:#172033}form{box-sizing:border-box;width:min(360px,calc(100vw - 24px));padding:24px;background:#fff;border:1px solid #cbd5e1;border-radius:12px;box-shadow:0 12px 36px #0004}strong,label,p{display:block;margin:0 0 12px}p{overflow-wrap:anywhere}select{box-sizing:border-box;width:100%;padding:10px;margin-bottom:18px}button{padding:9px 16px;margin-right:8px;cursor:pointer}button[type=submit]{background:#2563eb;color:white;border:1px solid #2563eb;border-radius:6px}'
+    const form = document.createElement('form')
+    form.setAttribute('role', 'dialog')
+    form.setAttribute('aria-modal', 'true')
+    form.setAttribute('aria-label', '保存到 SafeVault')
+    const title = document.createElement('strong')
+    title.textContent = '保存到 SafeVault'
+    const summary = document.createElement('p')
+    summary.textContent = `检测到「${username}」可能已登录，请选择保存位置。`
+    const label = document.createElement('label')
+    label.textContent = '保存到标签（必选）'
+    const select = document.createElement('select')
+    select.required = true
+    const placeholder = document.createElement('option')
+    placeholder.value = ''
+    placeholder.textContent = '请选择自定义标签'
+    select.appendChild(placeholder)
+    tabs.forEach(tab => {
+      const option = document.createElement('option')
+      option.value = tab.id
+      option.textContent = tab.name
+      select.appendChild(option)
+    })
+    label.appendChild(select)
+    const save = document.createElement('button')
+    save.type = 'submit'
+    save.textContent = '保存'
+    const cancel = document.createElement('button')
+    cancel.type = 'button'
+    cancel.textContent = '取消'
+    let finished = false
+    const finish = tabId => {
+      if (finished) return
+      finished = true
+      window.removeEventListener('pagehide', handlePageHide)
+      host.remove()
+      resolve(tabId)
+    }
+    const handlePageHide = () => finish(null)
+    window.addEventListener('pagehide', handlePageHide, { once: true })
+    cancel.addEventListener('click', () => finish(null))
+    form.addEventListener('submit', event => { event.preventDefault(); if (select.value) finish(select.value) })
+    form.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); finish(null) }
+      // 键盘焦点保留在保存对话框内。
+      if (event.key === 'Tab') {
+        const controls = [select, save, cancel]
+        const index = controls.indexOf(shadow.activeElement)
+        event.preventDefault()
+        controls[(index + (event.shiftKey ? 2 : 1)) % 3].focus()
+      }
+    })
+    form.append(title, summary, label, save, cancel)
+    shadow.append(style, form)
+    document.documentElement.appendChild(host)
+    select.focus()
+  })
+}
+
 function refreshDetectedForms() {
   detectedForms = globalThis.SafeVaultFieldDetector.detectLoginForms(document.querySelectorAll('input'))
 }
@@ -36,11 +101,18 @@ async function checkPendingLogin() {
     if (!response?.ok || !response.data?.pending) return
     const { username } = response.data
     // 页面跳转且登录表单消失只能说明“可能成功”，由用户确认后才写入保险箱。
-    if (!window.confirm(`检测到「${username}」可能已登录，是否保存到 SafeVault 默认标签？`)) {
+    const tabs = response.data.tabs || []
+    if (!tabs.length) {
+      window.alert('请先在 SafeVault 主程序创建自定义标签，再通过插件保存账号。')
       await chrome.runtime.sendMessage({ type: 'discardPendingLogin' })
       return
     }
-    const saved = await chrome.runtime.sendMessage({ type: 'acceptPendingLogin' })
+    const tabId = await chooseSaveTab(tabs, username)
+    if (!tabId) {
+      await chrome.runtime.sendMessage({ type: 'discardPendingLogin' })
+      return
+    }
+    const saved = await chrome.runtime.sendMessage({ type: 'acceptPendingLogin', tabId })
     if (!saved?.ok) window.alert('账号未能保存，请打开 SafeVault 插件手动添加。')
   } catch (error) {
     console.warn('SafeVault 检查待保存账号失败：', error)

@@ -53,12 +53,11 @@ function Sidebar({
   }, [])
 
   useEffect(() => {
-    try {
-      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth))
-    } catch (error) {
-      console.error('保存侧栏宽度失败：', error)
-    }
-  }, [sidebarWidth])
+    // 指针拖动期间只更新布局，停止后再保存偏好，减少主线程同步存储开销。
+    if (isResizing) return
+    try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth)) }
+    catch (error) { console.error('保存侧栏宽度失败：', error) }
+  }, [isResizing, sidebarWidth])
 
   useEffect(() => {
     if (collapsed) {

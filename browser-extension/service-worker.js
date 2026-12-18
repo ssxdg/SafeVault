@@ -30,6 +30,8 @@ function getTrustedContext(sender) {
 }
 
 function rememberSelection(context, accountId) {
+  // 多框架长时间导航时也回收过期选择，避免 Map 持续增长。
+  for (const [key, value] of selectedAccounts) if (value.expiresAt <= Date.now()) selectedAccounts.delete(key)
   selectedAccounts.set(context.key, { accountId, expiresAt: Date.now() + SELECTION_TTL_MS })
 }
 
@@ -114,6 +116,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
   if (message?.type === 'saveCredential') {
+    if (typeof message.tabId !== 'string' || !message.tabId || message.tabId === 'default-tab') {
+      sendResponse({ ok: false, code: 'INVALID_REQUEST' })
+      return false
+    }
     sendNative(createRequest('createCredential', context.origin, {
       loginUrl: context.loginUrl,
       accountName: message.accountName,
@@ -174,29 +180,41 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true, data: { pending: false } })
         return
       }
+      const tabResult = await sendNative(createRequest('listTabs', context.origin))
+      if (!tabResult?.ok) { sendResponse(tabResult); return }
       await chrome.storage.session.set({ [pendingLoginKey(context)]: { ...pending, prompted: true } })
-      sendResponse({ ok: true, data: { pending: true, accountName: pending.accountName, username: pending.username } })
+      sendResponse({ ok: true, data: { pending: true, accountName: pending.accountName, username: pending.username,
+        tabs: (tabResult.data?.tabs || []).filter(tab => tab.id !== 'default-tab') } })
     }).catch(() => sendResponse({ ok: false, code: 'UPDATE_FAILED' }))
     return true
   }
   if (message?.type === 'acceptPendingLogin' || message?.type === 'discardPendingLogin') {
     getPendingLogin(context).then(async pending => {
       const key = pendingLoginKey(context)
-      await chrome.storage.session.remove(key)
       if (!pending || pending.origin !== context.origin || !pending.prompted) {
         sendResponse({ ok: false, code: 'SELECTION_EXPIRED' })
         return
       }
       if (message.type === 'discardPendingLogin') {
+        await chrome.storage.session.remove(key)
         sendResponse({ ok: true })
         return
       }
-      sendResponse(await sendNative(createRequest('createCredential', pending.origin, {
+      if (typeof message.tabId !== 'string' || !message.tabId || message.tabId === 'default-tab') {
+        sendResponse({ ok: false, code: 'INVALID_REQUEST' })
+        return
+      }
+      // 失败时保留有效期内的暂存内容，不能先删除再尝试写入。
+      const result = await sendNative(createRequest('createCredential', pending.origin, {
         loginUrl: pending.loginUrl,
         accountName: pending.accountName,
         username: pending.username,
         password: pending.password,
-      })))
+        tabId: message.tabId,
+      }))
+      if (result?.ok || result?.code === 'ALREADY_EXISTS') await chrome.storage.session.remove(key)
+      else await chrome.storage.session.set({ [key]: { ...pending, prompted: false } })
+      sendResponse(result)
     }).catch(() => sendResponse({ ok: false, code: 'UPDATE_FAILED' }))
     return true
   }

@@ -7,12 +7,13 @@ const themeManager = require('./themeManager')
 const windowStateManager = require('./windowStateManager')
 const { VaultSession, isValidIdleTimeoutMinutes } = require('./vaultSession')
 const { createClipboardManager, DEFAULT_HISTORY_SHORTCUT } = require('./clipboardManager')
-const { normalizeWebsiteOrigin, normalizeExecutablePath, findCredentialsForApp, findMatchingAppTarget } = require('./credentialMatcher')
+const { normalizeWebsiteOrigin, normalizeExecutablePath, findCredentialsForApp, findMatchingAppTarget, findCredentialsForOrigin } = require('./credentialMatcher')
+const { removeExactDuplicates } = require('./dataNormalizer')
 const { createBridgeServer, getCurrentUserSid, writeBridgeConfig } = require('./bridgeServer')
 const { createNativeHostManager } = require('./nativeHostManager')
 const { createAppSettingsManager } = require('./appSettingsManager')
 const { createGitSyncManager } = require('./gitSyncManager')
-const { mergeVaultWriteData, getWriteSnapshots } = require('./vaultMerge')
+const { mergeVaultData, mergeVaultWriteData, getWriteSnapshots } = require('./vaultMerge')
 const { createBrowserBridge } = require('./browserBridge')
 
 const isDev = !app.isPackaged
@@ -631,13 +632,19 @@ if (!gotTheLock) {
       onHistoryChange: broadcastClipboardHistory,
     })
     // 用户主动暂停之外持续采集文本和图片；锁定只限制查看，不改变采集规则。
-    clipboardPollTimer = setInterval(() => {
+    let clipboardPollInFlight = false
+    clipboardPollTimer = setInterval(async () => {
+      if (clipboardPollInFlight) return
+      clipboardPollInFlight = true
       try {
-        clipboardManager.capture()
+        // 复用常驻桥接获取轻量序号；兼容旧桥接时仍使用带图片/容量上限的采集。
+        const changed = await runBridgeCommand('clipboard-sequence')
+        if (forceQuit) return
+        clipboardManager.capture(changed.success && Number.isInteger(changed.clipboardSequence) ? changed.clipboardSequence : null)
         if (clipboardError) { clipboardError = ''; broadcastClipboardHistory() }
       } catch (error) {
         if (clipboardError !== error.message) { clipboardError = error.message; broadcastClipboardHistory() }
-      }
+      } finally { clipboardPollInFlight = false }
     }, 500)
     vaultSession = new VaultSession({
       unlock: password => fileManager.unlockVault(password),
@@ -697,9 +704,13 @@ if (!gotTheLock) {
         }),
         createCredential: async ({ origin, loginUrl, accountName, username, password, tabId }) => queueVaultMutation(async () => {
           const currentData = await vaultSession.requireData()
+          // 去重检查必须在写队列内执行，避免多个浏览器框架同时检查通过后重复新增。
+          if (findCredentialsForOrigin(currentData, origin).some(item => item.username.trim().toLowerCase() === username.trim().toLowerCase())) {
+            return { success: false, code: 'ALREADY_EXISTS' }
+          }
           const updatedData = structuredClone(currentData)
           const targetTab = updatedData.tabs.find(tab => tab.id === tabId)
-          if (!targetTab || normalizeWebsiteOrigin(loginUrl) !== origin) return { success: false }
+          if (!targetTab || tabId === 'default-tab' || normalizeWebsiteOrigin(loginUrl) !== origin) return { success: false }
           const accountId = `account-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
           const now = new Date().toISOString()
           const account = {
@@ -1273,6 +1284,20 @@ registerVaultHandler('writeVaultData', 'vault-write-data', async (event, data, b
   const result = await fileManager.writeEncryptedData(merged.data)
   if (result.success) vaultSession.replaceData(result.data)
   return result
+}))
+ipcMain.handle('vault-cleanup-duplicates', async (event, apply = false) => queueVaultMutation(async () => {
+  const generation = vaultSession.generation
+  const current = await vaultSession.requireData()
+  const cleaned = removeExactDuplicates(current)
+  if (apply !== true || !cleaned.removed) return { success: true, removed: cleaned.removed }
+  // 备份成功后才能清理；删除指纹随密码库同步，防止旧设备把重复项重新带回。
+  await gitSyncManager.backupData(current, '清理重复数据前的备份')
+  if (generation !== vaultSession.generation) return { success: false, cancelled: true, error: '备份期间密码库会话已变化，已停止清理。' }
+  const merged = mergeVaultData(cleaned.data, current, current)
+  if (merged.conflicts.length) return { success: false, error: '清理出现数据冲突，已停止操作。' }
+  const result = await fileManager.writeEncryptedData(merged.data)
+  if (result.success) vaultSession.replaceData(result.data)
+  return { ...result, removed: cleaned.removed }
 }))
 ipcMain.handle('vault-export-encrypted', async () => {
   if (vaultSession.getStatus().state !== 'unlocked') return { success: false, error: '密码库尚未解锁。' }

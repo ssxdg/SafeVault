@@ -1,6 +1,11 @@
 const DEFAULT_SECRET_TTL_MS = 30_000
 const { randomUUID, createHash } = require('crypto')
 const MAX_TEXT_LENGTH = 1_000_000
+// 限制新采集图片及普通历史的内存体积；用户已固定的历史仍完整保留。
+const MAX_IMAGE_PIXELS = 16_000_000
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const DEFAULT_HISTORY_BYTES = 32 * 1024 * 1024
+const historyItemBytes = item => 2 * ((item.text?.length || 0) + (item.imageData?.length || 0) + (item.previewData?.length || 0))
 const DEFAULT_HISTORY_SHORTCUT = 'CommandOrControl+Shift+V'
 
 function createClipboardManager({
@@ -14,6 +19,7 @@ function createClipboardManager({
   saveHistory = () => {},
   onHistoryChange = () => {},
   maxHistory = 100,
+  maxHistoryBytes = DEFAULT_HISTORY_BYTES,
 } = {}) {
   if (typeof readText !== 'function' || typeof writeText !== 'function') {
     throw new Error('ClipboardManager 需要 readText 和 writeText 函数。')
@@ -24,6 +30,8 @@ function createClipboardManager({
   let lastKey = readCurrent().key
   let state = { enabled: true, shortcut: DEFAULT_HISTORY_SHORTCUT, items: [] }
   let loadError = ''
+  let captureWarning = ''
+  let lastSequence = null
   try {
     const saved = loadHistory()
     const seen = new Set()
@@ -39,11 +47,19 @@ function createClipboardManager({
     }).map(item => ({ ...item, type: item.type === 'image' ? 'image' : 'text', pinned: item.pinned === true,
       copiedAt: Number.isFinite(item.copiedAt) ? item.copiedAt : Date.now() }))
     let ordinaryCount = 0
+    let totalBytes = items.filter(item => item.pinned).reduce((sum, item) => sum + historyItemBytes(item), 0)
     state = {
       enabled: saved?.enabled !== false,
       shortcut: typeof saved?.shortcut === 'string' ? saved.shortcut : DEFAULT_HISTORY_SHORTCUT,
       // 固定项永久保留，数量上限仅约束未固定记录，升级旧历史时也不裁掉固定项。
-      items: items.filter(item => item.pinned || ordinaryCount++ < maxHistory),
+      items: items.filter(item => {
+        if (item.pinned) return true
+        const bytes = historyItemBytes(item)
+        if (ordinaryCount >= maxHistory || totalBytes + bytes > maxHistoryBytes) return false
+        ordinaryCount++
+        totalBytes += bytes
+        return true
+      }),
     }
   } catch (error) {
     // 读取失败时禁止后续覆盖存储，防止损坏文件或系统解密异常造成历史丢失。
@@ -54,6 +70,7 @@ function createClipboardManager({
     const image = readImage()
     if (image && !image.isEmpty()) {
       const { width, height } = image.getSize()
+      if (width * height > MAX_IMAGE_PIXELS) return { type: 'oversized', key: `oversized:${width}x${height}` }
       // 位图指纹用于去重，只有内容变化时才编码 PNG 和缩略图，减少轮询开销。
       const key = `image:${width}x${height}:${createHash('sha256').update(image.toBitmap()).digest('hex')}`
       return { type: 'image', key, image, width, height }
@@ -63,7 +80,7 @@ function createClipboardManager({
   }
 
   function getHistory() {
-    return { ...state, items: state.items.map(item => ({ ...item })), error: loadError }
+    return { ...state, items: state.items.map(item => ({ ...item })), error: loadError || captureWarning }
   }
 
   function commit(nextState) {
@@ -73,8 +90,19 @@ function createClipboardManager({
     onHistoryChange()
   }
 
-  function capture() {
+  function capture(sequence = null) {
+    if (!state.enabled) { lastSequence = sequence; return }
+    // Windows 剪贴板序号不变时直接返回，不能反复解码同一张大图。
+    if (sequence !== null && sequence === lastSequence) return
+    const previousSequence = lastSequence
     const current = readCurrent()
+    lastSequence = sequence
+    if (current.type === 'oversized') {
+      captureWarning = '图片超过 1600 万像素，已跳过采集以控制内存。'
+      if (lastKey !== current.key) onHistoryChange()
+      lastKey = current.key
+      return
+    }
     if (current.key === lastKey) return
     if (!state.enabled || (current.type === 'text' && (!current.text.length || current.text.length > MAX_TEXT_LENGTH))) {
       lastKey = current.key
@@ -93,14 +121,37 @@ function createClipboardManager({
       imageData: existing?.imageData || current.image.toDataURL(),
       previewData: existing?.previewData || current.image.resize({ width: Math.min(current.width, 480) }).toDataURL(),
     } : { type: 'text', text: current.text }
+    const contentBytes = historyItemBytes(content)
+    if (contentBytes > Math.min(MAX_IMAGE_BYTES, maxHistoryBytes)) {
+      captureWarning = '内容超过单条历史体积上限，已跳过采集。'
+      lastKey = current.key
+      onHistoryChange()
+      return
+    }
+    // 先淘汰最旧的普通项；固定内容永不因容量限制被删除。
+    let totalBytes = items.reduce((sum, item) => sum + historyItemBytes(item), contentBytes)
+    for (let index = items.length - 1; index >= 0 && totalBytes > maxHistoryBytes; index--) {
+      if (items[index].pinned) continue
+      totalBytes -= historyItemBytes(items[index])
+      items.splice(index, 1)
+    }
+    if (totalBytes > maxHistoryBytes && !existing?.pinned) {
+      captureWarning = '固定历史已占满容量，请整理后继续采集。'
+      lastKey = current.key
+      onHistoryChange()
+      return
+    }
+    captureWarning = ''
     items.unshift({ ...content, id: existing?.id || randomUUID(), pinned: existing?.pinned || false, copiedAt: Date.now() })
-    commit({ ...state, items })
+    try { commit({ ...state, items }) }
+    catch (error) { lastSequence = previousSequence; throw error }
     lastKey = current.key
   }
 
   function setEnabled(enabled) {
     if (typeof enabled !== 'boolean') throw new Error('无效的采集状态。')
     lastKey = readCurrent().key
+    lastSequence = null
     commit({ ...state, enabled })
   }
 

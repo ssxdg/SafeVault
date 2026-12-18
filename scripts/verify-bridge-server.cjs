@@ -71,11 +71,19 @@ async function main() {
   assert.strictEqual(listed.data.credentials.length, 1)
   assert.strictEqual(Object.hasOwn(listed.data.credentials[0], 'password'), false)
 
+  const missingTab = await first.handleMessage({ token: first.sessionToken, request: request('createCredential', {
+    accountName: '未选择标签', username: 'new-user', password: 'secret', loginUrl: 'https://example.com/login',
+  }) })
+  assert.equal(missingTab.code, 'INVALID_REQUEST', '插件必须明确选择保存位置')
+  const defaultTab = await first.handleMessage({ token: first.sessionToken, request: request('createCredential', {
+    accountName: '默认标签', username: 'new-user', password: 'secret', loginUrl: 'https://example.com/login', tabId: 'default-tab',
+  }) })
+  assert.equal(defaultTab.code, 'INVALID_REQUEST', '插件不能继续写入默认标签')
   const created = await first.handleMessage({
     token: first.sessionToken,
     request: request('createCredential', {
       accountName: 'Example 2', username: 'bob', password: 'another-secret',
-      loginUrl: 'https://example.com/login',
+      loginUrl: 'https://example.com/login', tabId: 'tab-1',
     }),
   })
   assert.deepStrictEqual(created.data, { accountId: 'account-2' })
@@ -86,7 +94,7 @@ async function main() {
     token: first.sessionToken,
     request: request('createCredential', {
       accountName: 'Duplicate', username: 'alice', password: 'secret',
-      loginUrl: 'https://example.com/login',
+      loginUrl: 'https://example.com/login', tabId: 'tab-1',
     }),
   })
   assert.strictEqual(duplicate.code, 'ALREADY_EXISTS')

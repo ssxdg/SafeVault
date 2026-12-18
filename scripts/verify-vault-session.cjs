@@ -1,5 +1,120 @@
 const assert = require('assert')
 const { VaultSession } = require('../electron/vaultSession')
+const fs = require('fs')
+const path = require('path')
+const vm = require('vm')
+
+async function verifyRendererSaveQueue() {
+  // 执行实际保存回调，以可控慢磁盘验证多次请求只保留一个最新快照。
+  const source = fs.readFileSync(path.join(__dirname, '../src/App.jsx'), 'utf8')
+  const block = source.slice(source.indexOf('  const writeDataNow ='), source.indexOf('  const flushScheduledSave ='))
+  const writes = []
+  let finishWrite
+  let rejectWrite
+  const context = vm.createContext({
+    useCallback: callback => callback,
+    window: { electronAPI: { writeVaultData: payload => {
+      writes.push(payload)
+      return new Promise((resolve, reject) => {
+        rejectWrite = reject
+        finishWrite = result => resolve(result || { success: true, data: { version: payload.version } })
+      })
+    } } },
+    latestDataRef: { current: { version: 0 } }, savedDataRef: { current: { version: 0 } },
+    syncWriteBlockedRef: { current: false }, dataWriteProtectedRef: { current: false },
+    vaultEpochRef: { current: 0 }, queuedWriteRef: { current: null }, saveInFlightRef: { current: false },
+    saveChainRef: { current: Promise.resolve() }, browserSavePendingRef: { current: true },
+    showStatus() {}, showInfo() {}, setData() {},
+  })
+  vm.runInContext(`${block}\nglobalThis.writeDataNow = writeDataNow`, context)
+  const first = context.writeDataNow({ version: 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  const waiting = []
+  for (let version = 2; version <= 100; version++) {
+    context.latestDataRef.current = { version }
+    waiting.push(context.writeDataNow(context.latestDataRef.current))
+  }
+  assert.equal(writes.length, 1)
+  finishWrite()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(writes.length, 2, '慢保存后只应提交最新快照')
+  assert.equal(writes[1].version, 100)
+  assert.equal(writes[1].__saveBase.version, 1, '最新保存必须使用已确认的基线')
+  finishWrite()
+  await Promise.all([first, ...waiting])
+  assert.equal(context.savedDataRef.current.version, 100)
+  assert.equal(context.queuedWriteRef.current, null)
+
+  // 上一会话的写入失败不能清掉重新解锁后排队的新编辑。
+  const oldSessionWrite = context.writeDataNow({ version: 101 })
+  await new Promise(resolve => setImmediate(resolve))
+  context.vaultEpochRef.current++
+  context.savedDataRef.current = { version: 0 }
+  context.latestDataRef.current = { version: 200 }
+  const newSessionWrite = context.writeDataNow(context.latestDataRef.current)
+  finishWrite({ success: false, error: 'old session locked' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(writes.at(-1).version, 200, '旧会话失败后仍需保存新会话')
+  finishWrite()
+  const newResult = await newSessionWrite
+  await oldSessionWrite
+  assert.equal(newResult.success, true)
+  assert.equal(context.savedDataRef.current.version, 200)
+  const rejectedOldWrite = context.writeDataNow({ version: 201 })
+  await new Promise(resolve => setImmediate(resolve))
+  context.vaultEpochRef.current++
+  context.savedDataRef.current = { version: 0 }
+  context.latestDataRef.current = { version: 300 }
+  const latestWrite = context.writeDataNow(context.latestDataRef.current)
+  rejectWrite(new Error('old IPC rejected'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(writes.at(-1).version, 300, '旧 IPC 异常不能中断新会话队列')
+  finishWrite()
+  await Promise.all([rejectedOldWrite, latestWrite])
+
+  // 连续移动同一账号不得使用过期闭包将其重复插入目标标签。
+  const moveBlock = source.slice(source.indexOf('  const updateAccount ='), source.indexOf('  const deleteAccount ='))
+  const account = { id: 'a1', username: 'alice', password: 'old', useCount: 3 }
+  context.latestDataRef.current = { tabs: [
+    { id: 'default-tab', accounts: [account] }, { id: 'work', accounts: [{ ...account }] },
+  ] }
+  context.updateData = data => { context.latestDataRef.current = data }
+  context.setActiveTabId = () => {}
+  vm.runInContext(`${moveBlock}\nglobalThis.moveAccount = updateAccount`, context)
+  context.moveAccount('default-tab', 'a1', { password: 'new' }, 'work')
+  context.moveAccount('default-tab', 'a1', { password: 'new' }, 'work')
+  assert.equal(context.latestDataRef.current.tabs[0].accounts.length, 0)
+  assert.equal(context.latestDataRef.current.tabs[1].accounts.length, 1)
+  assert.equal(context.latestDataRef.current.tabs[1].accounts[0].password, 'new')
+
+  // 旧清理响应的 finally 不能解除重新解锁后的新同步保护。
+  const cleanupBlock = source.slice(source.indexOf('  const handleCleanupDuplicates ='), source.indexOf('  const handleSecuritySave ='))
+  let confirmCleanup
+  let finishCleanup
+  let action = null
+  context.gitSyncInFlightRef = { current: false }
+  context.cleanupUpdatesRef = { current: null }
+  context.flushScheduledSave = async () => ({ success: true })
+  context.showConfirm = (options, callback) => { confirmCleanup = callback }
+  context.setGitSyncAction = value => { action = value }
+  context.window.electronAPI.cleanupVaultDuplicates = async apply => apply
+    ? await new Promise(resolve => { finishCleanup = () => resolve({ success: true, data: { tabs: [] }, removed: 1 }) })
+    : { success: true, removed: 1 }
+  vm.runInContext(`${cleanupBlock}\nglobalThis.cleanup = handleCleanupDuplicates`, context)
+  await context.cleanup()
+  const oldCleanup = confirmCleanup()
+  await new Promise(resolve => setImmediate(resolve))
+  context.vaultEpochRef.current++
+  const newerUpdates = [() => {}]
+  context.cleanupUpdatesRef.current = newerUpdates
+  context.gitSyncInFlightRef.current = true
+  action = 'sync'
+  finishCleanup()
+  await oldCleanup
+  assert.equal(context.gitSyncInFlightRef.current, true)
+  assert.equal(context.cleanupUpdatesRef.current, newerUpdates)
+  assert.equal(action, 'sync')
+}
 
 function createClock() {
   let currentTime = 0
@@ -28,6 +143,7 @@ function createClock() {
 }
 
 async function main() {
+  await verifyRendererSaveQueue()
   // 解锁进行中锁定时，迟到结果不能恢复会话，也不能留下文件管理器的活动密码。
   let finishUnlock
   let cleanupCalls = 0

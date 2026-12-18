@@ -6,6 +6,10 @@ namespace SafeVault.Bridge.Automation;
 
 public sealed class ForegroundWindowInspector
 {
+    // 只读取系统变化序号，避免 Electron 轮询时重复展开剪贴板位图。
+    [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
+
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const uint TokenQuery = 0x0008;
     private const int TokenIntegrityLevel = 25;

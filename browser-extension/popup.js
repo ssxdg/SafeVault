@@ -31,15 +31,17 @@ function statusText(code) {
 }
 
 function renderTabs(tabs, selectedId = tabSelect.value) {
+  // 插件新增只提供自定义标签，并保留空选项，要求用户明确选择位置。
+  tabs = tabs.filter(tab => tab.id !== 'default-tab')
   availableTabs = tabs
   tabSelect.disabled = tabs.length === 0
   tabStatus.textContent = tabs.length ? '' : '密码库没有可用标签，请先在主程序中创建标签。'
   tabSelect.replaceChildren()
   tabList.replaceChildren()
-  if (tabs.length === 0) {
+  {
     const option = document.createElement('option')
     option.value = ''
-    option.textContent = '没有可用标签'
+    option.textContent = tabs.length ? '请选择保存标签' : '请先在主程序中创建自定义标签'
     tabSelect.appendChild(option)
   }
   tabs.forEach(tab => {
@@ -94,7 +96,7 @@ function renderTabs(tabs, selectedId = tabSelect.value) {
     }
     tabList.appendChild(tag)
   })
-  tabSelect.value = tabs.some(tab => tab.id === selectedId) ? selectedId : (tabs.find(tab => tab.id === 'default-tab')?.id || tabs[0]?.id || '')
+  tabSelect.value = tabs.some(tab => tab.id === selectedId) ? selectedId : ''
   Array.from(tabList.children).forEach((tag, index) => tag.setAttribute('aria-current', String(tabs[index].id === tabSelect.value)))
 }
 
@@ -196,6 +198,7 @@ saveForm.addEventListener('submit', async event => {
   const tabId = tabSelect.value
   if (!accountName || !username || !password || !tabId) return
   const button = saveForm.querySelector('button[type="submit"]')
+  if (button.disabled) return
   button.disabled = true
   setStatus('正在保存账号...')
   // 手动添加的密码直接传给本机桥接，不进入扩展会话暂存。

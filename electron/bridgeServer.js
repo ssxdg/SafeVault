@@ -67,7 +67,7 @@ function createBridgeServer({
         || typeof request.username !== 'string' || !request.username.trim() || request.username.length > 320
         || typeof request.password !== 'string' || !request.password || request.password.length > 4096
         || typeof request.loginUrl !== 'string' || normalizeWebsiteOrigin(request.loginUrl) !== origin
-        || (request.tabId != null && (typeof request.tabId !== 'string' || !request.tabId || request.tabId.length > 128)))) {
+        || typeof request.tabId !== 'string' || !request.tabId || request.tabId === 'default-tab' || request.tabId.length > 128)) {
       return createError(requestId, 'INVALID_REQUEST')
     }
     if (request.action === 'renameTab'
@@ -97,6 +97,7 @@ function createBridgeServer({
     const summaries = findCredentialsForOrigin(data, origin)
     if (request.action === 'createCredential') {
       if (typeof createCredential !== 'function') return createError(requestId, 'UPDATE_UNAVAILABLE')
+      if (!data.tabs.some(tab => tab.id === request.tabId)) return createError(requestId, 'NOT_FOUND')
       // 同站同用户名不重复建档；同一地址的其他用户名可以独立保存。
       if (summaries.some(item => item.username.trim().toLowerCase() === request.username.trim().toLowerCase())) {
         return createError(requestId, 'ALREADY_EXISTS')
@@ -107,11 +108,11 @@ function createBridgeServer({
         accountName: request.accountName.trim(),
         username: request.username.trim(),
         password: request.password,
-        tabId: request.tabId || 'default-tab',
+        tabId: request.tabId,
       })
       return result?.success
         ? { requestId, ok: true, code: 'OK', data: { accountId: result.accountId } }
-        : createError(requestId, 'UPDATE_FAILED')
+        : createError(requestId, result?.code || 'UPDATE_FAILED')
     }
     if (request.action === 'listCredentials') {
       return { requestId, ok: true, code: 'OK', data: { credentials: summaries } }

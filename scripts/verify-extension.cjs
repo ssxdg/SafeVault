@@ -58,6 +58,7 @@ async function verifyAutomaticLoginSave() {
         nativeRequests.push(request)
         callback(request.action === 'listCredentials'
           ? { ok: true, data: { credentials: [] } }
+          : request.action === 'listTabs' ? { ok: true, data: { tabs: [{ id: 'default-tab', name: '默认' }, { id: 'tab-work', name: '工作' }] } }
           : { ok: true, data: { accountId: 'saved-account' } })
       },
     },
@@ -89,7 +90,11 @@ async function verifyAutomaticLoginSave() {
   assert.strictEqual(candidate.data.pending, true)
   assert.strictEqual(candidate.data.username, 'alice')
   assert.strictEqual(Object.hasOwn(candidate.data, 'password'), false)
-  const saved = await dispatch({ type: 'acceptPendingLogin' }, 'https://example.com/dashboard')
+  assert.deepEqual(Array.from(candidate.data.tabs, tab => tab.id), ['tab-work'])
+  const withoutLocation = await dispatch({ type: 'acceptPendingLogin' }, 'https://example.com/dashboard')
+  assert.equal(withoutLocation.code, 'INVALID_REQUEST')
+  assert.equal(session.size, 1, '缺少位置时保留待保存账号，不写默认标签')
+  const saved = await dispatch({ type: 'acceptPendingLogin', tabId: 'tab-work' }, 'https://example.com/dashboard')
   assert.strictEqual(saved.ok, true)
   assert.strictEqual(session.size, 0)
   const create = nativeRequests.find(request => request.action === 'createCredential')
@@ -97,6 +102,7 @@ async function verifyAutomaticLoginSave() {
   assert.strictEqual(create.loginUrl, 'https://example.com/login')
   assert.strictEqual(create.username, 'alice')
   assert.strictEqual(create.password, 'secret')
+  assert.strictEqual(create.tabId, 'tab-work')
 }
 
 function verifyFieldDetection() {
@@ -196,7 +202,7 @@ async function verifyPopupSave() {
   let wasReset = false
   const statusElement = { textContent: '' }
   const button = { disabled: false }
-  const tabSelect = { value: 'tab-work', addEventListener() {}, replaceChildren() {}, appendChild() {} }
+  const tabSelect = { value: '', addEventListener() {}, replaceChildren() {}, appendChild() {} }
   const tabStatus = { textContent: '' }
   const tabList = { children: [], replaceChildren() { this.children = [] }, appendChild(item) { this.children.push(item) } }
   const fields = {
@@ -235,6 +241,9 @@ async function verifyPopupSave() {
     },
   })
   await new Promise(resolve => setImmediate(resolve))
+  assert.equal(tabSelect.value, '', '手动保存必须让用户选择位置，不能自动选择默认标签')
+  assert.equal(tabList.children.length, 1, '默认标签不应出现在插件保存位置中')
+  tabSelect.value = 'tab-work'
   await submitHandler({ preventDefault() {} })
   assert.strictEqual(savedMessage.accountName, 'Example')
   assert.strictEqual(savedMessage.username, 'bob')

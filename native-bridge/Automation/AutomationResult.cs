@@ -7,7 +7,8 @@ public sealed record AutomationResult(
     string? Message = null,
     AppIdentity? AppIdentity = null,
     IReadOnlyList<AutomationFieldCandidate>? Fields = null,
-    ClipboardPasteTarget? PasteTarget = null);
+    ClipboardPasteTarget? PasteTarget = null,
+    uint? ClipboardSequence = null);
 
 // 原窗口和子输入控件的句柄只由主进程持有，不向剪贴板界面暴露。
 public sealed record ClipboardPasteTarget(AppIdentity Identity, long FocusedWindowHandle, int? SelectionStart, int? SelectionEnd);

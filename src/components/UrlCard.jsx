@@ -2,7 +2,7 @@ import React, { useState } from 'react'
 import copyIcon from '../images/复制.png'
 import NotePreview from './NotePreview'
 
-function UrlCard({ urlItem, onEdit, onDelete, onIncrementUse, showStatus, onConfirm }) {
+function UrlCard({ urlItem, onEdit, onDelete, onIncrementUse, showStatus, onConfirm, moveAction }) {
   const [showToken, setShowToken] = useState(false)
 
   const copy = (text, label) => {
@@ -56,6 +56,7 @@ function UrlCard({ urlItem, onEdit, onDelete, onIncrementUse, showStatus, onConf
       <div className="card-header">
         <span className="card-title">{urlItem.name || '未命名网址'}</span>
         <div className="card-actions">
+          {moveAction}
           <button className="icon-btn" onClick={onEdit} title="编辑">✏️</button>
           <button className="icon-btn delete-btn" onClick={handleDelete} title="删除">🗑️</button>
         </div>

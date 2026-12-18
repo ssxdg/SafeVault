@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Dropdown } from 'antd'
 
-function BottomBar({ isBrowser = false, statusMsg, onExport, onImport, onPlaintextExport, onBrowserSettings, onGitSettings, onGitSync, onGitPush, onGitPull, onSyncHistory, gitSyncAction, gitSyncFeedback }) {
+function BottomBar({ isBrowser = false, statusMsg, onExport, onImport, onPlaintextExport, onCleanupDuplicates, onBrowserSettings, onGitSettings, onGitSync, onGitPush, onGitPull, onSyncHistory, gitSyncAction, gitSyncFeedback }) {
   // 网页与桌面共用真实密码库；系统文件对话框及扩展、Git 配置仍从桌面入口执行。
   const [isBrowserMessageVisible, setIsBrowserMessageVisible] = useState(isBrowser)
   // 连接提示仅在进入浏览器模式时短暂展示，不长期占用编辑区域。
@@ -26,7 +26,8 @@ function BottomBar({ isBrowser = false, statusMsg, onExport, onImport, onPlainte
             </button>
             <Dropdown trigger={['click']} placement="topLeft" getPopupContainer={trigger => trigger.parentElement} menu={{ items: [
               { key: 'pull', label: '仅拉取合并' }, { key: 'push', label: '仅上传' }, { type: 'divider' }, { key: 'history', label: '同步备份与恢复' },
-            ], onClick: ({ key }) => ({ pull: onGitPull, push: onGitPush, history: onSyncHistory })[key]?.() }}>
+              { key: 'cleanup', label: '清理重复数据' },
+            ], onClick: ({ key }) => ({ pull: onGitPull, push: onGitPush, history: onSyncHistory, cleanup: onCleanupDuplicates })[key]?.() }}>
               <button className="btn btn-secondary btn-sm" aria-label="更多同步操作" disabled={isBrowser || Boolean(gitSyncAction)} title={desktopOnlyTitle || undefined}>▾</button>
             </Dropdown>
           </div>

@@ -115,6 +115,9 @@ function App() {
   const latestDataRef = useRef(null)
   const savedDataRef = useRef(null)
   const saveChainRef = useRef(Promise.resolve())
+  const queuedWriteRef = useRef(null)
+  const saveInFlightRef = useRef(false)
+  const cleanupUpdatesRef = useRef(null)
   const vaultEpochRef = useRef(0)
   const dataWriteProtectedRef = useRef(false)
 
@@ -166,6 +169,8 @@ function App() {
       setGitSyncFeedback(null)
       latestDataRef.current = null
       savedDataRef.current = null
+      queuedWriteRef.current = null
+      cleanupUpdatesRef.current = null
       browserSavePendingRef.current = false
       setData(null)
       setActiveTabId(null)
@@ -236,22 +241,40 @@ function App() {
     }
 
     const epoch = vaultEpochRef.current
-    const task = saveChainRef.current.then(async () => {
-      if (epoch !== vaultEpochRef.current || syncWriteBlockedRef.current || !savedDataRef.current) return { success: true, skipped: true }
-      // 旧 preload 只转发首参数，因此在首参数内也携带基线；归一化保存时不会写入该传输字段。
-      const result = await window.electronAPI.writeVaultData({ ...targetData, __saveBase: savedDataRef.current }, savedDataRef.current)
-      if (result?.success && epoch === vaultEpochRef.current) {
-        if (latestDataRef.current === targetData) browserSavePendingRef.current = false
-        // 仍在编辑时保留后续输入；下一次保存基于本次提交的界面快照继续合并。
-        savedDataRef.current = targetData
-        if (latestDataRef.current === targetData && result.data) {
-          latestDataRef.current = result.data
-          savedDataRef.current = result.data
-          setData(result.data)
+    // 慢磁盘下只保留最新待保存快照，避免连续编辑把整库快照堆积到 Promise 队列。
+    queuedWriteRef.current = { targetData, epoch }
+    if (saveInFlightRef.current) return await saveChainRef.current
+    saveInFlightRef.current = true
+    const task = Promise.resolve().then(async () => {
+      let result = { success: true, skipped: true }
+      while (queuedWriteRef.current) {
+        const pending = queuedWriteRef.current
+        queuedWriteRef.current = null
+        const { targetData, epoch } = pending
+        if (epoch !== vaultEpochRef.current || syncWriteBlockedRef.current || !savedDataRef.current) continue
+        if (targetData === savedDataRef.current) continue
+        // 旧 preload 只转发首参数，因此在首参数内也携带基线；归一化保存时不会写入该传输字段。
+        try {
+          result = await window.electronAPI.writeVaultData({ ...targetData, __saveBase: savedDataRef.current })
+        } catch (error) {
+          result = { success: false, error: error.message }
         }
+        // 锁定后可能已经重新解锁；旧请求失败不能清空新会话排队的快照。
+        if (epoch !== vaultEpochRef.current) { result = { success: true, skipped: true }; continue }
+        if (result?.success && epoch === vaultEpochRef.current) {
+          if (latestDataRef.current === targetData) browserSavePendingRef.current = false
+          // 仍在编辑时保留后续输入；下一次保存基于本次提交的界面快照继续合并。
+          savedDataRef.current = targetData
+          if (latestDataRef.current === targetData && result.data) {
+            latestDataRef.current = result.data
+            savedDataRef.current = result.data
+            setData(result.data)
+          }
+        }
+        if (result?.success === false) { queuedWriteRef.current = null; break }
       }
       return result
-    })
+    }).catch(error => ({ success: false, error: error.message })).finally(() => { saveInFlightRef.current = false })
     saveChainRef.current = task.catch(() => {})
     const result = await task
     if (result?.success === false) {
@@ -277,6 +300,52 @@ function App() {
     await flushScheduledSave()
     await lockVault('manual')
   }, [flushScheduledSave, lockVault])
+
+  const handleCleanupDuplicates = useCallback(async () => {
+    if (gitSyncInFlightRef.current || !window.electronAPI?.cleanupVaultDuplicates) return
+    const previewEpoch = vaultEpochRef.current
+    if ((await flushScheduledSave())?.success === false) return
+    const preview = await window.electronAPI.cleanupVaultDuplicates().catch(error => ({ success: false, error: error.message }))
+    if (previewEpoch !== vaultEpochRef.current) return
+    if (!preview?.success) { showInfo({ title: '检查失败', message: preview?.error || '无法读取密码库。', type: 'error' }); return }
+    if (!preview.removed) { showStatus('没有发现同标签内完全重复的账号或网址'); return }
+    showConfirm({ title: '清理重复数据', message: `发现 ${preview.removed} 条完全重复的记录，是否清理？`,
+      detail: '仅合并同标签内业务内容完全一致的账号和网址，保留使用次数较高的记录。先创建加密备份，可在“同步备份与恢复”中找回。', confirmText: '备份并清理',
+    }, async () => {
+      if (gitSyncInFlightRef.current || previewEpoch !== vaultEpochRef.current) return
+      const cleanupEpoch = vaultEpochRef.current
+      // 暂停界面编辑，避免清理结果覆盖等待写入的新修改；主进程写队列仍保护插件并发写入。
+      gitSyncInFlightRef.current = true
+      setGitSyncAction('cleanup')
+      try {
+        if ((await flushScheduledSave())?.success === false) return
+        if (cleanupEpoch !== vaultEpochRef.current) return
+        cleanupUpdatesRef.current = []
+        const result = await window.electronAPI.cleanupVaultDuplicates(true)
+        if (cleanupEpoch !== vaultEpochRef.current) return
+        if (!result?.success) { showInfo({ title: '清理失败', message: result?.error || '清理未完成。', type: 'error' }); return }
+        if (result.data) {
+          latestDataRef.current = result.data
+          savedDataRef.current = result.data
+          browserSavePendingRef.current = false
+          setData(result.data)
+        }
+        showStatus(`已清理 ${result.removed} 条重复记录，清理前数据已加密备份`)
+      } catch (error) {
+        if (cleanupEpoch === vaultEpochRef.current) showInfo({ title: '清理失败', message: error.message, type: 'error' })
+      } finally {
+        // 旧清理迟到返回时，不得解除新会话中另一轮同步/清理的编辑保护。
+        if (cleanupEpoch === vaultEpochRef.current) {
+          const updates = cleanupUpdatesRef.current || []
+          cleanupUpdatesRef.current = null
+          gitSyncInFlightRef.current = false
+          setGitSyncAction(null)
+          // 清理结果先落到界面，再回放排队期间插件的新账号、密码或标签通知。
+          updates.forEach(applyUpdate => applyUpdate())
+        }
+      }
+    })
+  }, [flushScheduledSave, showConfirm, showInfo, showStatus])
 
   const handleSecuritySave = useCallback(async (currentPassword, options) => {
     // 更换加密密码前先清空防抖保存队列，确保最近一次编辑也使用新密码保存。
@@ -328,8 +397,9 @@ function App() {
 
   useEffect(() => {
     if (!window.electronAPI?.onVaultCredentialUpdated) return undefined
-    return window.electronAPI.onVaultCredentialUpdated(update => {
+    return window.electronAPI.onVaultCredentialUpdated(function applyCredentialUpdate(update) {
       if (!update?.accountId || typeof update.newPassword !== 'string' || !latestDataRef.current) return
+      if (cleanupUpdatesRef.current) { cleanupUpdatesRef.current.push(() => applyCredentialUpdate(update)); return }
       const baseline = savedDataRef.current?.tabs.flatMap(tab => tab.accounts || []).find(account => account.id === update.accountId)
       const updatedData = {
         ...latestDataRef.current,
@@ -349,8 +419,12 @@ function App() {
 
   useEffect(() => {
     if (!window.electronAPI?.onVaultCredentialCreated) return undefined
-    return window.electronAPI.onVaultCredentialCreated(({ account, tabId }) => {
+    return window.electronAPI.onVaultCredentialCreated(function applyCredentialCreated({ account, tabId }) {
       if (!account?.id || !latestDataRef.current) return
+      if (cleanupUpdatesRef.current) { cleanupUpdatesRef.current.push(() => applyCredentialCreated({ account, tabId })); return }
+      if (latestDataRef.current.syncTombstones?.some(item => item.type === 'account' && item.id === account.id)) return
+      // 迟到或重发的通知不能把已经移到其他标签的账号重新插回旧标签。
+      if (latestDataRef.current.tabs.some(tab => (tab.accounts || []).some(item => item.id === account.id))) return
       // 插件已在主进程落盘；合并到当前编辑快照，防止待执行的自动保存覆盖新账号。
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
       const updatedData = {
@@ -368,8 +442,9 @@ function App() {
 
   useEffect(() => {
     if (!window.electronAPI?.onVaultTabRenamed) return undefined
-    return window.electronAPI.onVaultTabRenamed(({ tabId, tabName }) => {
+    return window.electronAPI.onVaultTabRenamed(function applyTabRenamed({ tabId, tabName }) {
       if (!tabId || !tabName || !latestDataRef.current) return
+      if (cleanupUpdatesRef.current) { cleanupUpdatesRef.current.push(() => applyTabRenamed({ tabId, tabName })); return }
       // 插件已将改名写入密码库，同步当前编辑快照以免自动保存覆盖新名称。
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
       const baseline = savedDataRef.current?.tabs.find(tab => tab.id === tabId)
@@ -432,6 +507,7 @@ function App() {
   }, [])
 
   const addNotepad = useCallback(() => {
+    if (gitSyncInFlightRef.current) return
     setData(prev => {
       const now = new Date().toISOString()
       const newNote = {
@@ -453,6 +529,7 @@ function App() {
   }, [scheduleSave])
 
   const selectNotepad = useCallback((noteId) => {
+    if (gitSyncInFlightRef.current) return
     setData(prev => {
       const newData = { ...prev, activeNotepadId: noteId }
       scheduleSave(newData)
@@ -462,6 +539,7 @@ function App() {
   }, [scheduleSave])
 
   const renameNotepad = useCallback((noteId, name) => {
+    if (gitSyncInFlightRef.current) return
     setData(prev => {
       const now = new Date().toISOString()
       const newData = {
@@ -476,6 +554,7 @@ function App() {
   }, [scheduleSave])
 
   const updateNotepadContent = useCallback((noteId, content) => {
+    if (gitSyncInFlightRef.current) return
     setData(prev => {
       const now = new Date().toISOString()
       const newData = {
@@ -490,6 +569,7 @@ function App() {
   }, [scheduleSave])
 
   const deleteNotepad = useCallback((noteId) => {
+    if (gitSyncInFlightRef.current) return
     setData(prev => {
       const currentNotes = prev.notepads || []
       const now = new Date().toISOString()
@@ -505,6 +585,7 @@ function App() {
   }, [scheduleSave])
 
   const reorderNotepads = useCallback((newNotepads) => {
+    if (gitSyncInFlightRef.current) return
     setData(prev => {
       const nextActiveId = newNotepads.some(note => note.id === prev.activeNotepadId)
         ? prev.activeNotepadId
@@ -639,35 +720,38 @@ function App() {
 
   // --- Account operations ---
   const addAccount = useCallback((tabId, account) => {
+    const current = latestDataRef.current
+    if (!current?.tabs.some(tab => tab.id === tabId)) return
     const now = new Date().toISOString()
-    const newAcc = { id: generateId(), ...account, useCount: 0, createdAt: now, updatedAt: now }
+    // 表单校验可能异步完成，使用最新快照且始终生成新 ID，防止覆盖期间收到的插件数据。
+    const newAcc = { ...account, id: generateId(), useCount: 0, createdAt: now, updatedAt: now }
     updateData({
-      ...data,
-      tabs: data.tabs.map(t =>
+      ...current,
+      tabs: current.tabs.map(t =>
         t.id === tabId ? { ...t, accounts: [newAcc, ...t.accounts] } : t
       ),
     })
-  }, [data, updateData])
+  }, [updateData])
 
   const updateAccount = useCallback((tabId, accId, account, targetTabId = tabId) => {
     const now = new Date().toISOString()
-    const existing = data.tabs.find(t => t.id === tabId)?.accounts.find(a => a.id === accId)
-    if (!existing || !data.tabs.some(t => t.id === targetTabId)) return
-    // 编辑时换页签只移动当前记录，保留使用次数及创建时间。
+    const current = latestDataRef.current
+    const existing = current?.tabs.find(t => t.id === tabId)?.accounts.find(a => a.id === accId)
+    if (!existing || !current.tabs.some(t => t.id === targetTabId)) return
+    // 只移动当前记录并停留在原标签，方便连续整理；保留使用次数及创建时间。
     updateData({
-      ...data,
-      tabs: data.tabs.map(t =>
+      ...current,
+      tabs: current.tabs.map(t =>
         t.id === tabId && tabId !== targetTabId
           ? { ...t, accounts: t.accounts.filter(a => a.id !== accId) }
           : t.id === targetTabId
             ? { ...t, accounts: tabId === targetTabId
               ? t.accounts.map(a => a.id === accId ? { ...a, ...account, updatedAt: now } : a)
-              : [{ ...existing, ...account, updatedAt: now }, ...t.accounts] }
+              : [{ ...existing, ...account, id: accId, updatedAt: now }, ...t.accounts.filter(a => a.id !== accId)] }
             : t
       ),
     })
-    if (tabId !== targetTabId) setActiveTabId(targetTabId)
-  }, [data, updateData])
+  }, [updateData])
 
   const deleteAccount = useCallback((tabId, accId) => {
     updateData({
@@ -690,17 +774,25 @@ function App() {
     })
   }, [data, updateData])
 
-  const updateUrl = useCallback((tabId, urlId, urlItem) => {
+  const updateUrl = useCallback((tabId, urlId, urlItem, targetTabId = tabId) => {
+    const current = latestDataRef.current
+    const existing = current?.tabs.find(t => t.id === tabId)?.urls.find(item => item.id === urlId)
+    if (!existing || !current.tabs.some(t => t.id === targetTabId)) return
     const now = new Date().toISOString()
+    // 快捷移动后停留在原标签，保持 ID、创建时间、Token 与使用次数不变。
     updateData({
-      ...data,
-      tabs: data.tabs.map(t =>
-        t.id === tabId
-          ? { ...t, urls: t.urls.map(u => u.id === urlId ? { ...u, ...urlItem, updatedAt: now } : u) }
-          : t
+      ...current,
+      tabs: current.tabs.map(t =>
+        t.id === tabId && tabId !== targetTabId
+          ? { ...t, urls: t.urls.filter(item => item.id !== urlId) }
+          : t.id === targetTabId
+            ? { ...t, urls: tabId === targetTabId
+              ? t.urls.map(item => item.id === urlId ? { ...item, ...urlItem, updatedAt: now } : item)
+              : [{ ...existing, ...urlItem, id: urlId, updatedAt: now }, ...t.urls.filter(item => item.id !== urlId)] }
+            : t
       ),
     })
-  }, [data, updateData])
+  }, [updateData])
 
   const deleteUrl = useCallback((tabId, urlId) => {
     updateData({
@@ -712,27 +804,35 @@ function App() {
   }, [data, updateData])
 
   // --- Use count ---
-  const incrementAccountUse = useCallback((tabId, accId) => {
+  const incrementAccountUse = useCallback((_tabId, accId) => {
+    const current = latestDataRef.current
+    const owner = current?.tabs.find(tab => tab.accounts.some(account => account.id === accId))
+    if (!owner) return
+    // 复制结果可能晚于快捷移动返回，按账号最新位置计数，不能写回移动前快照。
     updateData({
-      ...data,
-      tabs: data.tabs.map(t =>
-        t.id === tabId
+      ...current,
+      tabs: current.tabs.map(t =>
+        t.id === owner.id
           ? { ...t, accounts: t.accounts.map(a => a.id === accId ? { ...a, useCount: (a.useCount || 0) + 1 } : a) }
           : t
       ),
     })
-  }, [data, updateData])
+  }, [updateData])
 
-  const incrementUrlUse = useCallback((tabId, urlId) => {
+  const incrementUrlUse = useCallback((_tabId, urlId) => {
+    const current = latestDataRef.current
+    const owner = current?.tabs.find(tab => tab.urls.some(item => item.id === urlId))
+    if (!owner) return
+    // 网址同样按最新所属标签更新，保留移动及其后的其他编辑。
     updateData({
-      ...data,
-      tabs: data.tabs.map(t =>
-        t.id === tabId
+      ...current,
+      tabs: current.tabs.map(t =>
+        t.id === owner.id
           ? { ...t, urls: t.urls.map(u => u.id === urlId ? { ...u, useCount: (u.useCount || 0) + 1 } : u) }
           : t
       ),
     })
-  }, [data, updateData])
+  }, [updateData])
 
   // --- Import / Export ---
   const handleExport = useCallback(async () => {
@@ -1089,7 +1189,7 @@ function App() {
         onSecuritySettings={() => setIsSecuritySettingsOpen(true)}
         onWindowClose={handleWindowClose}
       />
-      <div className="app-body">
+      <div className="app-body" inert={gitSyncAction === 'cleanup' ? '' : undefined}>
         <Sidebar
           tabs={data.tabs}
           activeTabId={activeTabId}
@@ -1130,7 +1230,7 @@ function App() {
             onUpdateAccount={(id, acc, targetTabId) => updateAccount(activeTabId, id, acc, targetTabId)}
             onDeleteAccount={(id) => deleteAccount(activeTabId, id)}
             onAddUrl={(url) => addUrl(activeTabId, url)}
-            onUpdateUrl={(id, url) => updateUrl(activeTabId, id, url)}
+            onUpdateUrl={(id, url, targetTabId) => updateUrl(activeTabId, id, url, targetTabId)}
             onDeleteUrl={(id) => deleteUrl(activeTabId, id)}
             onIncrementAccountUse={(id) => incrementAccountUse(activeTabId, id)}
             onIncrementUrlUse={(id) => incrementUrlUse(activeTabId, id)}
@@ -1145,6 +1245,7 @@ function App() {
         onExport={handleExport}
         onImport={requestImport}
         onPlaintextExport={handlePlaintextExport}
+        onCleanupDuplicates={handleCleanupDuplicates}
         onBrowserSettings={() => setIsBrowserSettingsOpen(true)}
         onGitSettings={() => { setGitSyncFeedback(null); setIsGitSettingsOpen(true) }}
         onGitSync={() => runSync('sync')}
@@ -1170,6 +1271,12 @@ function App() {
         onHistorySource={loadGitVersions}
       />}
       <AppDialog dialog={dialog} onClose={closeDialog} onConfirm={confirmDialog} />
+      {gitSyncAction === 'cleanup' && (
+        <div className="modal-overlay" role="status" aria-live="polite" aria-label="正在清理重复数据" tabIndex={-1}
+          ref={element => element?.focus()} onKeyDownCapture={event => { event.preventDefault(); event.stopPropagation() }}>
+          <div className="modal"><div className="modal-header">正在加密备份并清理重复数据，请稍候…</div></div>
+        </div>
+      )}
       {isSecuritySettingsOpen && <VaultSecuritySettings
         theme={rootTheme}
         idleTimeoutMinutes={vaultStatus.idleTimeoutMinutes ?? 15}

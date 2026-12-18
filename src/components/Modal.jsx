@@ -20,6 +20,8 @@ function Modal({ modal, tabs = [], currentTabId, onSave, onClose }) {
   const [websiteDraft, setWebsiteDraft] = useState('')
   const [loginUrlError, setLoginUrlError] = useState('')
   const [targetTabId, setTargetTabId] = useState(currentTabId)
+  const submittingRef = useRef(false)
+  const [isSubmitting, setIsSubmitting] = useState(false)
 
   const firstInputRef = useRef(null)
   useEffect(() => { firstInputRef.current?.focus() }, [])
@@ -58,7 +60,16 @@ function Modal({ modal, tabs = [], currentTabId, onSave, onClose }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault()
-    onSave(isAccount ? await syncLoginTarget(form) : form, targetTabId)
+    // 网站目标校验跨进程等待时阻止连点，避免同一表单提交多次。
+    if (submittingRef.current) return
+    submittingRef.current = true
+    setIsSubmitting(true)
+    try {
+      await onSave(isAccount ? await syncLoginTarget(form) : form, targetTabId)
+    } finally {
+      submittingRef.current = false
+      setIsSubmitting(false)
+    }
   }
 
   const handleEscape = (event) => {
@@ -200,7 +211,7 @@ function Modal({ modal, tabs = [], currentTabId, onSave, onClose }) {
 
           <div className="modal-footer">
             <button type="button" className="btn btn-secondary" onClick={onClose}>取消</button>
-            <button type="submit" className="btn btn-primary">保存</button>
+            <button type="submit" className="btn btn-primary" disabled={isSubmitting}>{isSubmitting ? '保存中...' : '保存'}</button>
           </div>
         </form>
       </div>

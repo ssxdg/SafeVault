@@ -216,6 +216,7 @@ function NotesPad({
   const timerRef = useRef(null)
   const pendingSaveRef = useRef(null)
   const quillRef = useRef(null)
+  const quillCleanupRef = useRef(() => {})
   const tableRangeRef = useRef(null)
   const renameInputRef = useRef(null)
   const dragIdRef = useRef(null)
@@ -662,11 +663,23 @@ function NotesPad({
   }), [insertDivider, openTablePicker, updateColorButton])
 
   const handleQuillRef = useCallback((el) => {
+    quillCleanupRef.current()
+    quillCleanupRef.current = () => {}
     quillRef.current = el
     if (!el) return
-    setTimeout(() => {
+    let frameId = null
+    let attachedQuill = null
+    // 同一帧的文本、光标及滚动事件只测量一次布局，切换笔记时统一解绑。
+    const scheduleHint = () => {
+      if (frameId !== null) return
+      frameId = requestAnimationFrame(() => { frameId = null; refreshMarkdownHint() })
+    }
+    const hideHint = () => setMarkdownHint(null)
+    const timerId = setTimeout(() => {
+      if (quillRef.current !== el) return
       const quill = el.getEditor?.()
       if (!quill) return
+      attachedQuill = quill
       if (quill.root) {
         quill.root.setAttribute('spellcheck', 'false')
         quill.root.spellcheck = false
@@ -683,11 +696,19 @@ function NotesPad({
         updateColorButton(quill, 'color', recentColorsRef.current.color)
         updateColorButton(quill, 'background', recentColorsRef.current.background)
       }
-      quill.on('text-change', () => requestAnimationFrame(refreshMarkdownHint))
-      quill.on('selection-change', () => requestAnimationFrame(refreshMarkdownHint))
-      quill.root.addEventListener('scroll', refreshMarkdownHint, { passive: true })
-      quill.root.addEventListener('compositionstart', () => setMarkdownHint(null))
+      quill.on('text-change', scheduleHint)
+      quill.on('selection-change', scheduleHint)
+      quill.root.addEventListener('scroll', scheduleHint, { passive: true })
+      quill.root.addEventListener('compositionstart', hideHint)
     }, 0)
+    quillCleanupRef.current = () => {
+      clearTimeout(timerId)
+      if (frameId !== null) cancelAnimationFrame(frameId)
+      attachedQuill?.off('text-change', scheduleHint)
+      attachedQuill?.off('selection-change', scheduleHint)
+      attachedQuill?.root.removeEventListener('scroll', scheduleHint)
+      attachedQuill?.root.removeEventListener('compositionstart', hideHint)
+    }
   }, [refreshMarkdownHint, updateColorButton])
 
   return (

@@ -321,6 +321,45 @@ async function main() {
   assert.strictEqual(restoredImages.getHistory().items.length, 2, '重启后图片与固定状态都必须保留')
   restoredImages.clearHistory(true)
   assert.strictEqual(restoredImages.getHistory().items[0].id, imageId)
+  // 系统序号未变化或已暂停时，不得反复解码同一张图片。
+  let imageReads = 0
+  const bounded = createClipboardManager({ readText: () => '', writeText() {}, readImage: () => { imageReads++; return image }, maxHistoryBytes: 100 })
+  bounded.capture(1)
+  const readsAfterChange = imageReads
+  for (let index = 0; index < 100; index++) bounded.capture(1)
+  assert.equal(imageReads, readsAfterChange, '未变化的剪贴板不能重复解码图片')
+  bounded.setEnabled(false)
+  const readsAfterPause = imageReads
+  bounded.capture(2)
+  assert.equal(imageReads, readsAfterPause, '暂停时不读取图片')
+  // 容量按内容字节限制，固定项保留，超大位图不得先展开为像素缓冲区。
+  let boundedText = ''
+  const limitedHistory = createClipboardManager({ readText: () => boundedText, writeText() {}, maxHistoryBytes: 16 })
+  boundedText = 'aaaa'
+  limitedHistory.capture(1)
+  const pinnedId = limitedHistory.getHistory().items[0].id
+  limitedHistory.setPinned(pinnedId, true)
+  boundedText = 'bbbb'
+  limitedHistory.capture(2)
+  boundedText = 'cccc'
+  limitedHistory.capture(3)
+  assert.deepEqual(limitedHistory.getHistory().items.map(item => item.text), ['cccc', 'aaaa'])
+  boundedText = 'way too long for this limit'
+  limitedHistory.capture(4)
+  assert.equal(limitedHistory.getHistory().items.length, 2)
+  assert(limitedHistory.getHistory().error)
+  image = { isEmpty: () => false, getSize: () => ({ width: 10000, height: 10000 }),
+    toBitmap: () => { throw new Error('超大图片不应展开位图') } }
+  images.capture(100)
+  assert.match(images.getHistory().error, /1600/)
+  let retrySaves = 0
+  let retryText = ''
+  const retryHistory = createClipboardManager({ readText: () => retryText, writeText() {},
+    saveHistory: () => { if (++retrySaves === 1) throw new Error('disk full') } })
+  retryText = 'retry after failure'
+  assert.throws(() => retryHistory.capture(1), /disk full/)
+  retryHistory.capture(1)
+  assert.equal(retryHistory.getHistory().items.length, 1, '写盘失败后相同序号仍可重试')
   history.dispose()
   await verifyClipboardBridgeReuse()
   await verifyPickerLifecycle()

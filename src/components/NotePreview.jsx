@@ -14,9 +14,17 @@ function NotePreview({ note }) {
       setCanExpand(textRef.current.scrollHeight > textRef.current.clientHeight + 1)
     }
     updateOverflow()
-    const observer = new ResizeObserver(updateOverflow)
+    let frameId = null
+    const observer = new ResizeObserver(() => {
+      // 拖动窗口时合并连续测量，避免每次尺寸通知都同步读布局并更新状态。
+      if (frameId !== null) return
+      frameId = requestAnimationFrame(() => { frameId = null; updateOverflow() })
+    })
     observer.observe(containerRef.current)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      if (frameId !== null) cancelAnimationFrame(frameId)
+    }
   }, [expanded, note])
 
   return (

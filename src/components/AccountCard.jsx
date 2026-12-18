@@ -2,7 +2,7 @@ import React, { useState } from 'react'
 import copyIcon from '../images/复制.png'
 import NotePreview from './NotePreview'
 
-function SingleAccountCard({ account, compact = false, groupName = '', onEdit, onAddAnother, onDelete, onIncrementUse, showStatus, onConfirm }) {
+function SingleAccountCard({ account, compact = false, groupName = '', onEdit, onAddAnother, onDelete, onIncrementUse, showStatus, onConfirm, renderMoveAction }) {
   const [showPassword, setShowPassword] = useState(false)
 
   const copy = async (text, label) => {
@@ -63,6 +63,7 @@ function SingleAccountCard({ account, compact = false, groupName = '', onEdit, o
         <div className="card-actions">
           {compact && account.username && <button className="icon-btn" onClick={() => copy(account.username, '账号')} title="复制账号" aria-label="复制账号"><img className="account-action-copy-icon" src={copyIcon} alt="" /></button>}
           {!compact && account.loginUrl && <button className="icon-btn" onClick={onAddAnother} title="添加同站账号" aria-label="添加同站账号">＋</button>}
+          {renderMoveAction?.(account)}
           <button className="icon-btn" onClick={onEdit} title="编辑">✏️</button>
           <button className="icon-btn delete-btn" onClick={handleDelete} title="删除">🗑️</button>
         </div>
@@ -162,7 +163,7 @@ function SingleAccountCard({ account, compact = false, groupName = '', onEdit, o
   )
 }
 
-function AccountCard({ accounts, onEdit, onAddAnother, onDelete, onIncrementUse, showStatus, onConfirm }) {
+function AccountCard({ accounts, onEdit, onAddAnother, onDelete, onIncrementUse, showStatus, onConfirm, renderMoveAction }) {
   const primary = accounts[0]
   const openGroupUrl = async () => {
     if (window.electronAPI?.openUrl) {
@@ -192,6 +193,7 @@ function AccountCard({ accounts, onEdit, onAddAnother, onDelete, onIncrementUse,
     <SingleAccountCard
       key={account.id}
       account={account}
+      renderMoveAction={renderMoveAction}
       compact={compact}
       groupName={primary.accountName}
       onEdit={() => onEdit(account)}

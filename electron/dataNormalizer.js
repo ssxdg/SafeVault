@@ -201,7 +201,7 @@ function normalizeTabs(tabs, migrateLegacyLoginUrl) {
     accounts: normalizeAccounts(tab.accounts, migrateLegacyLoginUrl),
     urls: normalizeCollectionItems(tab.urls, 'url'),
   }))
-  // 旧保险箱没有默认页签时补齐，插件写入始终有稳定的落点。
+  // 保留旧保险箱的默认页签兼容性；插件新增账号必须另选自定义标签。
   if (!normalizedTabs.some(tab => tab.id === 'default-tab')) {
     normalizedTabs.push({ id: 'default-tab', name: '默认', accounts: [], urls: [] })
   }
@@ -253,7 +253,36 @@ function normalizeData(data) {
   })
 }
 
+// 清理只比较业务内容，忽略条目及登录目标 ID、时间和使用次数；不同标签互不合并。
+function removeExactDuplicates(data) {
+  let removed = 0
+  const canonical = value => {
+    if (Array.isArray(value)) return value.map(canonical)
+    if (!value || typeof value !== 'object') return value
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))
+  }
+  const cleanCollection = items => {
+    const unique = new Map()
+    for (const item of items || []) {
+      const { id, createdAt, updatedAt, useCount, loginTargets, ...fields } = item
+      const targets = (loginTargets || []).map(({ id: targetId, ...target }) => canonical(target))
+        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+      const key = createHash('sha256').update(JSON.stringify(canonical({ ...fields, loginTargets: targets }))).digest('hex')
+      const existing = unique.get(key)
+      if (existing) {
+        removed++
+        existing.useCount = Math.max(normalizeUseCount(existing.useCount), normalizeUseCount(useCount))
+      } else unique.set(key, { ...item })
+    }
+    return [...unique.values()]
+  }
+  return { data: { ...data, tabs: (data.tabs || []).map(tab => ({ ...tab,
+    accounts: cleanCollection(tab.accounts), urls: cleanCollection(tab.urls),
+  })) }, removed }
+}
+
 module.exports = {
+  removeExactDuplicates,
   EMPTY_DELTA,
   normalizeData,
   repairDuplicateIds,

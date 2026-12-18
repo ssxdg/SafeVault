@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('vault-tab-renamed', listener)
   },
   writeVaultData: (data, baseData) => ipcRenderer.invoke('vault-write-data', data, baseData),
+  cleanupVaultDuplicates: (apply = false) => ipcRenderer.invoke('vault-cleanup-duplicates', apply),
   copySecret: (value, ttlMs = 30_000) => ipcRenderer.invoke('vault-copy-secret', value, ttlMs),
   // 渲染层只传操作与记录 ID，不接触系统剪贴板、历史文件路径和原生自动化参数。
   clipboardHistoryAction: (action, payload) => ipcRenderer.invoke('clipboard-history-action', action, payload),
